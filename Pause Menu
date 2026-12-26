@@ -1,0 +1,134 @@
+extends Control
+## In-game pause menu (ESC): resume, save to a slot, volume sliders, quit to title.
+## Built in code so it needs no scene. Main creates it and connects the three signals.
+
+signal resumed
+signal save_requested(slot: int)
+signal quit_requested
+
+var _slot_buttons: Array[Button] = []
+var _resume_btn: Button
+var _note: Label
+
+func _ready() -> void:
+	process_mode = Node.PROCESS_MODE_ALWAYS
+	visible = false
+	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var dim := ColorRect.new()
+	dim.color = Color(0, 0, 0, 0.62)
+	dim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	add_child(dim)
+	var center := CenterContainer.new()
+	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	add_child(center)
+	var panel := PanelContainer.new()
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color(0.05, 0.06, 0.1, 0.97)
+	sb.border_color = Color(0.84, 0.69, 0.38)
+	sb.set_border_width_all(2)
+	sb.set_corner_radius_all(6)
+	sb.content_margin_left = 22
+	sb.content_margin_right = 22
+	sb.content_margin_top = 16
+	sb.content_margin_bottom = 16
+	panel.add_theme_stylebox_override("panel", sb)
+	center.add_child(panel)
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 5)
+	box.custom_minimum_size = Vector2(300, 0)
+	panel.add_child(box)
+	var title := Label.new()
+	title.text = "PAUSED"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.add_theme_font_size_override("font_size", 15)
+	title.add_theme_color_override("font_color", Color(0.95, 0.82, 0.5))
+	box.add_child(title)
+	_resume_btn = _button("Resume")
+	_resume_btn.pressed.connect(close)
+	box.add_child(_resume_btn)
+	var save_lbl := Label.new()
+	save_lbl.text = "Save game"
+	save_lbl.add_theme_font_size_override("font_size", 9)
+	save_lbl.add_theme_color_override("font_color", Color(0.7, 0.72, 0.8))
+	box.add_child(save_lbl)
+	for i in range(1, 4):
+		var b := _button("Slot %d" % i)
+		b.add_theme_font_size_override("font_size", 8)
+		b.pressed.connect(func(): save_requested.emit(i))
+		box.add_child(b)
+		_slot_buttons.append(b)
+	box.add_child(_slider_row("Music", "music"))
+	box.add_child(_slider_row("Effects", "sfx"))
+	_note = Label.new()
+	_note.add_theme_font_size_override("font_size", 8)
+	_note.add_theme_color_override("font_color", Color(0.95, 0.6, 0.55))
+	_note.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	box.add_child(_note)
+	var quit := _button("Quit to Main Menu")
+	quit.pressed.connect(func(): quit_requested.emit())
+	box.add_child(quit)
+
+func _button(text: String) -> Button:
+	var b := Button.new()
+	b.text = text
+	b.add_theme_font_size_override("font_size", 11)
+	var n := StyleBoxFlat.new()
+	n.bg_color = Color(0.1, 0.12, 0.2)
+	n.set_corner_radius_all(4)
+	n.content_margin_top = 4
+	n.content_margin_bottom = 4
+	var h := n.duplicate() as StyleBoxFlat
+	h.bg_color = Color(0.16, 0.18, 0.3)
+	h.border_color = Color(0.84, 0.69, 0.38)
+	h.set_border_width_all(2)
+	b.add_theme_stylebox_override("normal", n)
+	b.add_theme_stylebox_override("hover", h)
+	b.add_theme_stylebox_override("focus", h)
+	b.add_theme_stylebox_override("pressed", h)
+	b.add_theme_stylebox_override("disabled", n)
+	b.add_theme_color_override("font_disabled_color", Color(0.4, 0.42, 0.5))
+	b.pressed.connect(UiAudio.play_click)
+	return b
+
+func _slider_row(label: String, kind: String) -> HBoxContainer:
+	var row := HBoxContainer.new()
+	var l := Label.new()
+	l.text = label
+	l.custom_minimum_size = Vector2(60, 0)
+	l.add_theme_font_size_override("font_size", 10)
+	row.add_child(l)
+	var s := HSlider.new()
+	s.min_value = 0.0
+	s.max_value = 1.0
+	s.step = 0.05
+	s.value = GameAudio.get_volume(kind)
+	s.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	s.custom_minimum_size = Vector2(150, 14)
+	s.value_changed.connect(func(v: float):
+		GameAudio.set_volume(kind, v)
+		if kind == "sfx":
+			GameAudio.sfx("interact", -4.0, 0.0)
+	)
+	row.add_child(s)
+	return row
+
+## slot_texts: description of slots 1-3 ("EMPTY" or chapter info). can_save: false in fights / cutscenes.
+func open(can_save: bool, slot_texts: Array) -> void:
+	for i in _slot_buttons.size():
+		_slot_buttons[i].text = "Slot %d:  %s" % [i + 1, slot_texts[i]]
+		_slot_buttons[i].disabled = not can_save
+	_note.text = "" if can_save else "Saving is not possible right now."
+	visible = true
+	_resume_btn.grab_focus()
+
+func close() -> void:
+	visible = false
+	resumed.emit()
+
+func show_note(t: String) -> void:
+	_note.text = t
+
+func _input(e: InputEvent) -> void:
+	if visible and e is InputEventKey and e.pressed and not e.echo and e.keycode == KEY_ESCAPE:
+		close()
+		get_viewport().set_input_as_handled()
