@@ -1,0 +1,2042 @@
+extends Node2D
+const TS := 32
+const CELL := 72
+const CS := 0.8
+const VW := 640
+const VH := 360
+const NPC_SCENE := preload("res://scenes/characters/Npc.tscn")
+const SPARKLE_TEX: Texture2D = preload("res://assets/effects/sparkle.png")
+const HEART_FULL: Texture2D = preload("res://assets/ui/heart_full.png")
+const HEART_EMPTY: Texture2D = preload("res://assets/ui/heart_empty.png")
+const HUD_OBJ: Texture2D = preload("res://assets/ui/hud_objective.png")
+const SLOT_EMPTY: Texture2D = preload("res://assets/ui/slot_empty.png")
+const SLOT_FULL: Texture2D = preload("res://assets/ui/slot_full.png")
+const BAR_BACK: Texture2D = preload("res://assets/ui/bar_back.png")
+const BAR_FILL: Texture2D = preload("res://assets/ui/bar_fill.png")
+const BAR_FRAME: Texture2D = preload("res://assets/ui/bar_frame.png")
+const SHARD_TEX: Texture2D = preload("res://assets/effects/shard.png")
+
+signal line_done
+signal chosen_sig(i)
+
+var font: Font = ThemeDB.fallback_font
+var A := {}
+var aname := ""
+var aw := 0
+var ah := 0
+var ppos := Vector2(100, 100)
+var pface := 0
+var pmoving := false
+var psprint := false
+var pshape := "alex"
+var anim := 0.0
+var mode := "play"
+var prev_mode := "play"
+var night := false
+var flags := {}
+var inv: Array = []
+var clues: Array = []
+var frags := 0
+var step := 0
+var objective := ""
+var time := 0.0
+var shake := 0.0
+var near = null
+var npcs: Array = []
+var lightnodes: Array = []
+var postmat: ShaderMaterial
+var area_node: Node2D = null
+var entities: Node2D = null
+var panel_mode := ""
+var typing := false
+var vis_chars := 0.0
+var memtext := ""
+var memt := 0.0
+var toast_t := 0.0
+var toast_s := ""
+var glitch_t := 0.0
+var in_cutscene := false
+var transitioning := false
+# fight
+var php := 5
+var boss := {}
+var shards: Array = []
+var atk_cd := 0.0
+var atk_t := 0.0
+var inv_t := 0.0
+var exam_t := 0.0     ## > 0 while Alex crouches to examine a clue
+var cur_speaker := ""   ## who is talking right now (drives the talk animation)
+var extra_ok := {}
+var music_lock := ""      ## set by the endings so the area music does not replace the ending music
+var step_t := 0.0
+var blip_i := 0
+var prev_glitch := 0.0
+var hb_t := 0.0
+var down_t := -1.0   ## >= 0 while Alex's defeat animation plays
+var fight_on := false
+var hit_count := 0
+# chase
+var chase_on := false
+var victor_wp: Array = []
+var ending := 0
+var esc_t := -10.0
+var pause_menu: Control
+var autosave_t := 0.0
+
+# ---- nodes that live in scenes/game/Main.tscn
+@onready var world: Node2D = $World
+@onready var cam: Camera2D = $Camera
+@onready var cmod: CanvasModulate = $AmbientTint
+@onready var plight: PointLight2D = $PlayerLight
+@onready var rain: CPUParticles2D = $Rain
+@onready var dust: CPUParticles2D = $Dust
+@onready var fireflies: CPUParticles2D = $Fireflies
+@onready var overlay: Node2D = $Overlay
+@onready var player: Node2D = $Player
+@onready var boss_node: Node2D = $Boss
+@onready var fog1: TextureRect = $FogLayer/Fog1
+@onready var fog2: TextureRect = $FogLayer/Fog2
+@onready var post: ColorRect = $PostFxLayer/PostFx
+@onready var hud: Control = $HudLayer/Hud
+@onready var dlg_root: Control = $HudLayer/DialogueBox
+@onready var dlg_name: Label = $HudLayer/DialogueBox/NameLabel
+@onready var dlg_text: Label = $HudLayer/DialogueBox/TextLabel
+@onready var dlg_portrait: TextureRect = $HudLayer/DialogueBox/Portrait
+@onready var dlg_arrow: Label = $HudLayer/DialogueBox/ArrowLabel
+@onready var choice_box: VBoxContainer = $HudLayer/ChoiceBox
+@onready var panel: Control = $PanelLayer/InfoPanel
+@onready var card_root: ColorRect = $CardLayer/Card
+@onready var card_l1: Label = $CardLayer/Card/Line1
+@onready var card_l2: Label = $CardLayer/Card/Line2
+@onready var card_l3: Label = $CardLayer/Card/Line3
+@onready var fade_rect: ColorRect = $CardLayer/Fade
+
+func _ready() -> void:
+	RenderingServer.set_default_clear_color(Color(0.02, 0.02, 0.035))
+	# The game is 640x360 pixel art (the main menu uses 1920x1080)
+	get_window().content_scale_size = Vector2i(VW, VH)
+	get_window().content_scale_aspect = Window.CONTENT_SCALE_ASPECT_KEEP
+	postmat = post.material as ShaderMaterial
+	# these three nodes just call back into this script to draw
+	hud.set("cb", Callable(self, "draw_hud"))
+	panel.set("cb", Callable(self, "draw_panel"))
+	overlay.set("cb", Callable(self, "draw_overlay"))
+	mode = "cutscene"
+	set_post(1.0, Color(1, 1, 1), 1.0, 0.0)
+	load_area("town", Vector2(20 * TS, 14 * TS), false)
+	cmod.color = Color(0.45, 0.5, 0.7)
+	setup_pause_menu()
+	var dbg := OS.get_environment("FRAG_DEBUG")
+	if has_meta("direct_level"):
+		# an area scene was run on its own (F6): jump straight into that place
+		var dl: Dictionary = get_meta("direct_level")
+		call_deferred("start_direct_level", dl.get("area", "town"), dl.get("spawn", Vector2(20, 14)), dl.get("night", false), dl.get("pshape", "alex"))
+	elif dbg == "AUTO":
+		call_deferred("auto_play")
+	elif dbg == "CHASE":
+		call_deferred("auto_chase")
+	elif dbg != "":
+		call_deferred("debug_run", dbg)
+	elif not SaveGame.pending.is_empty():
+		call_deferred("load_saved_game", SaveGame.pending)
+	else:
+		call_deferred("start_game")
+
+func set_post(vig: float, tint: Color, sat: float, grain: float) -> void:
+	postmat.set_shader_parameter("vig", vig)
+	postmat.set_shader_parameter("tint", Vector3(tint.r, tint.g, tint.b))
+	postmat.set_shader_parameter("sat", sat)
+	postmat.set_shader_parameter("grain", 0.035 + grain)
+
+# ---------------------------------------------------------------- areas (scenes/areas/*.tscn)
+func load_area(nm: String, spawn: Vector2, nightv: bool) -> void:
+	night = nightv
+	aname = nm
+	# take the persistent actors out of the old area so they survive the swap
+	for a in [player, boss_node]:
+		if a.get_parent() != null:
+			a.get_parent().remove_child(a)
+	if area_node != null:
+		world.remove_child(area_node)
+		area_node.queue_free()
+		area_node = null
+	var packed: PackedScene = load("res://scenes/areas/%s.tscn" % nm.capitalize())
+	area_node = packed.instantiate()
+	world.add_child(area_node)
+	area_node.apply_variant(nightv)   # Town: switches to the red nightmare look when nightv is true
+	A = area_node.collect()           # solids, exits, interactables, NPCs, look of this area
+	aw = A.w * TS
+	ah = A.h * TS
+	npcs = A.npcs
+	entities = area_node.get_node("Entities")
+	entities.add_child(boss_node)
+	entities.add_child(player)
+	ppos = safe_spawn(spawn)
+	lightnodes.clear()
+	for l in area_node.get_lights():
+		l.set_meta("base", l.energy)
+		l.set_meta("f", float(l.get_meta("flicker", 0.0)))
+		l.set_meta("ph", randf() * 10.0)
+		lightnodes.append(l)
+	cmod.color = A.amb
+	set_post(A.post[0], A.post[1], A.post[2], A.post[3])
+	rain.emitting = A.rain
+	# ambient particles (PNG sprites): dust motes everywhere, fireflies on dry nights outdoors
+	dust.emitting = true
+	dust.modulate = Color(1, 0.9, 0.75, 0.9) if not nightv else Color(0.7, 0.8, 1.0, 0.7)
+	fireflies.emitting = nightv and not A.rain and nm in ["town", "lake", "forest"]
+	update_audio()
+	fog1.modulate = Color(A.fogc.r, A.fogc.g, A.fogc.b, A.fog)
+	fog2.modulate = Color(A.fogc.r, A.fogc.g, A.fogc.b, A.fog * 0.8)
+	var ox: int = max(0, (VW - aw) / 2)
+	var oy: int = max(0, (VH - ah) / 2)
+	cam.limit_left = -ox
+	cam.limit_top = -oy
+	cam.limit_right = aw + ox
+	cam.limit_bottom = ah + oy
+	cam.position = ppos
+	cam.reset_smoothing()
+	plight.visible = true
+	plight.energy = 0.25 if A.amb.get_luminance() > 0.75 else 0.7
+	near = null
+	sync_actors()
+
+func add_dynamic_npc(d: Dictionary) -> Dictionary:
+	# spawns an extra character (the ghost, Victor) from scenes/characters/Npc.tscn
+	var node := NPC_SCENE.instantiate()
+	node.sheet = d["sheet"]
+	node.position = d["p"]
+	entities.add_child(node)
+	d["node"] = node
+	npcs.append(d)
+	return d
+
+func remove_dynamic_npc(d: Dictionary) -> void:
+	npcs.erase(d)
+	if d.has("node") and is_instance_valid(d["node"]):
+		d["node"].queue_free()
+
+# every frame: copy the story state (positions, animation frames) onto the character nodes
+func sync_actors() -> void:
+	var rk := 0
+	var fr := 0
+	if pmoving:
+		rk = 2 if psprint else 1
+		fr = int(anim) % 6
+	else:
+		fr = int(anim) % 4
+	var mod := Color.WHITE
+	if pshape == "killer":
+		mod = Color(1.0, 0.85, 0.9)
+	if inv_t > 0 and int(inv_t * 14) % 2 == 0:
+		mod = Color(1, 0.4, 0.4, 0.6)
+	player.position = ppos
+	var psheet := pshape
+	# fight animations come from assets/characters/<shape>_combat.png (rows: attack / hurt / down)
+	if fight_on or down_t >= 0.0:
+		var csheet := pshape + "_combat"
+		if ResourceLoader.exists("res://assets/characters/%s.png" % csheet):
+			if down_t >= 0.0:
+				down_t += get_process_delta_time()
+				psheet = csheet
+				rk = 2
+				fr = mini(5, int(down_t * 9.0))
+			elif atk_t > 0.0:
+				psheet = csheet
+				rk = 0
+				fr = clampi(int((1.0 - atk_t / 0.25) * 6.0), 0, 5)
+			elif inv_t > 0.7:
+				psheet = csheet
+				rk = 1
+				fr = clampi(int((1.1 - inv_t) / 0.4 * 6.0), 0, 5)
+	# extra animations (assets/characters/<shape>_extra.png): examine a clue, talk, shiver during glitches
+	if not fight_on and down_t < 0.0 and psheet == pshape and has_extra(pshape):
+		if exam_t > 0.0:
+			exam_t = maxf(0.0, exam_t - get_process_delta_time())
+			psheet = pshape + "_extra"
+			rk = 1
+			fr = clampi(int((1.0 - exam_t / 0.9) * 6.0), 0, 5)
+		elif say_active and cur_speaker == "Alex" and not pmoving:
+			psheet = pshape + "_extra"
+			rk = 0
+			fr = int(time * 8.0) % 6
+		elif glitch_t > 0.0 and not pmoving:
+			psheet = pshape + "_extra"
+			rk = 2
+			fr = int(time * 18.0) % 6
+	player.show_frame(psheet, pface, fr, rk, mod, CS)
+	for n in npcs:
+		if not n.has("node") or not is_instance_valid(n["node"]):
+			continue
+		var nd: Node2D = n["node"]
+		var alpha: float = n.get("alpha", 1.0)
+		nd.visible = alpha > 0.01
+		nd.position = n.p
+		var nrk := 0
+		var nfr := int(time * 3.0 + n.p.x) % 4
+		if n.get("moving", false):
+			nrk = 2 if n.get("run", false) else 1
+			nfr = int(n.get("anim", 0.0) * (11.0 if n.get("run", false) else 7.5)) % 6
+		var nmod := Color(1, 1, 1, alpha)
+		if n.get("tint", null) != null:
+			nmod = n.tint * Color(1, 1, 1, alpha)
+		var nsc := CS * 0.92 if n.get("sit", false) else CS
+		var nsheet: String = n.sheet
+		var nface: int = n.face
+		if say_active and cur_speaker != "" and SPEAKER_SHEET.get(cur_speaker, "") == nsheet and not n.get("moving", false) and has_extra(nsheet):
+			nsheet = nsheet + "_extra"
+			nrk = 0
+			nfr = int(time * 8.0) % 6
+			var dv: Vector2 = ppos - n.p      # the speaker turns to face Alex
+			if absf(dv.x) > absf(dv.y):
+				nface = 2 if dv.x > 0 else 1
+			else:
+				nface = 0 if dv.y > 0 else 3
+		nd.show_frame(nsheet, nface, nfr, nrk, nmod, nsc)
+	boss_node.visible = fight_on
+	if fight_on:
+		var bmod := Color(1.0, 0.7 + 0.3 * sin(time * 9.0), 0.7)
+		if boss.get("flash", 0.0) > 0:
+			bmod = Color(3, 3, 3)
+		boss_node.position = boss.p
+		var bsheet := "killer"
+		var brk := 2
+		var bfr := int(time * 8.0) % 6
+		if ResourceLoader.exists("res://assets/characters/killer_combat.png"):
+			if boss.get("flash", 0.0) > 0:
+				bsheet = "killer_combat"
+				brk = 1
+				bfr = clampi(int((0.12 - boss.flash) / 0.12 * 6.0), 0, 5)
+			elif boss.get("dash", 0.0) > 0:
+				bsheet = "killer_combat"
+				brk = 0
+				bfr = clampi(int((1.0 - boss.dash / 0.32) * 6.0), 0, 5)
+		boss_node.show_frame(bsheet, boss.face, bfr, brk, bmod, CS * 1.15)
+
+# world overlay: E prompt, sparkles on clues, boss shards, sword swing (drawn by Overlay in Main.tscn)
+func draw_overlay(c: CanvasItem) -> void:
+	if A.is_empty():
+		return
+	for i in A.inter:
+		if inter_ok(i) and i.get("spark", false):
+			var bob := sin(time * 3.0 + i.p.x) * 3.0
+			c.draw_texture(SPARKLE_TEX, i.p + Vector2(0, -16 + bob) - SPARKLE_TEX.get_size() * 0.5)
+	for s in shards:
+		var sp: Vector2 = s.p
+		c.draw_texture(SHARD_TEX, sp - SHARD_TEX.get_size() * 0.5)
+	if fight_on and atk_t > 0:
+		var dirv := face_vec(pface)
+		var ang := dirv.angle()
+		c.draw_arc(ppos + Vector2(0, -22) + dirv * 8, 30, ang - 1.0, ang + 1.0, 14, Color(1, 1, 1, atk_t * 4.0), 3.0)
+	if near != null and mode == "play":
+		var lbl: String = near.label
+		var tp: Vector2 = near.p + Vector2(0, -52)
+		if near.has("sheet"):
+			tp = near.p + Vector2(0, -60)
+		var w := font.get_string_size(lbl, 0, -1, 9).x + 28
+		c.draw_rect(Rect2(tp.x - w / 2, tp.y - 11, w, 15), Color(0.04, 0.05, 0.09, 0.85))
+		c.draw_rect(Rect2(tp.x - w / 2, tp.y - 11, w, 15), Color(0.95, 0.8, 0.45), false, 1.0)
+		c.draw_rect(Rect2(tp.x - w / 2 + 3, tp.y - 9, 11, 11), Color(0.95, 0.8, 0.45))
+		c.draw_string(font, Vector2(tp.x - w / 2 + 6, tp.y - 0.5), "E", 0, -1, 9, Color(0.1, 0.08, 0.05))
+		c.draw_string(font, Vector2(tp.x - w / 2 + 18, tp.y - 0.5), lbl, 0, -1, 9, Color(1, 1, 1))
+
+# ---------------------------------------------------------------- input / update
+func keydown(k: Key) -> bool:
+	return Input.is_key_pressed(k)
+
+func _unhandled_input(e: InputEvent) -> void:
+	var adv := false
+	if e is InputEventKey and e.pressed and not e.echo:
+		if e.keycode == KEY_E or e.keycode == KEY_SPACE or e.keycode == KEY_ENTER:
+			adv = true
+	if e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT:
+		adv = true
+	if mode == "dialogue":
+		if adv:
+			if typing:
+				vis_chars = 9999
+			else:
+				line_done.emit()
+		return
+	if mode == "choice":
+		if e is InputEventKey and e.pressed and not e.echo:
+			if e.keycode == KEY_1:
+				chosen_sig.emit(0)
+			elif e.keycode == KEY_2:
+				chosen_sig.emit(1)
+		return
+	if mode == "ending_wait":
+		if adv:
+			line_done.emit()
+		return
+	if e is InputEventKey and e.pressed and not e.echo:
+		if panel_mode != "":
+			if e.keycode == KEY_ESCAPE or e.keycode == KEY_TAB or e.keycode == KEY_M or e.keycode == KEY_I:
+				close_panel()
+			return
+		if mode == "play" or mode == "fight":
+			if e.keycode == KEY_TAB:
+				open_panel("journal")
+			elif e.keycode == KEY_M:
+				open_panel("map")
+			elif e.keycode == KEY_I:
+				open_panel("inv")
+			elif e.keycode == KEY_ESCAPE and not transitioning:
+				open_pause()
+		if mode == "play" and e.keycode == KEY_E and not transitioning:
+			if near != null:
+				do_interact(near)
+		if mode == "fight" and (e.keycode == KEY_SPACE or e.keycode == KEY_J):
+			player_attack()
+	if mode == "fight" and e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT:
+		player_attack()
+
+func move_vec() -> Vector2:
+	var v := Vector2.ZERO
+	if keydown(KEY_W) or keydown(KEY_UP):
+		v.y -= 1
+	if keydown(KEY_S) or keydown(KEY_DOWN):
+		v.y += 1
+	if keydown(KEY_A) or keydown(KEY_LEFT):
+		v.x -= 1
+	if keydown(KEY_D) or keydown(KEY_RIGHT):
+		v.x += 1
+	return v
+
+func foot_rect(p: Vector2) -> Rect2:
+	return Rect2(p.x - 7, p.y - 6, 14, 6)
+
+func blocked(p: Vector2) -> bool:
+	var r := foot_rect(p)
+	if r.position.x < 0 or r.position.y < 0 or r.end.x > aw or r.end.y > ah:
+		return true
+	for s in A.solids:
+		if r.intersects(s):
+			return true
+	return false
+
+func _physics_process(dt: float) -> void:
+	time += dt
+	autosave_t += dt
+	if autosave_t > 12.0:
+		autosave_t = 0.0
+		if OS.get_environment("FRAG_DEBUG") == "" and can_save():
+			SaveGame.write(0, make_save())
+	if glitch_t > 0.4 and prev_glitch <= 0.4:
+		GameAudio.sfx("glitch", -4.0, 0.0)
+	prev_glitch = glitch_t
+	if OS.get_environment("FRAG_DEBUG") != "":
+		if mode == "dialogue":
+			if typing:
+				vis_chars = 9999
+			else:
+				line_done.emit()
+		elif mode == "ending_wait":
+			line_done.emit()
+	postmat.set_shader_parameter("t", time)
+	if glitch_t > 0:
+		glitch_t -= dt
+		postmat.set_shader_parameter("glitch", 1.0 if glitch_t > 0 else 0.0)
+	elif mode == "fight":
+		postmat.set_shader_parameter("glitch", 0.15)
+	else:
+		postmat.set_shader_parameter("glitch", 0.0)
+	if memt > 0:
+		memt -= dt
+	if toast_t > 0:
+		toast_t -= dt
+	# fog drift
+	fog1.position += Vector2(-6, 2) * dt
+	fog2.position += Vector2(9, -3) * dt
+	if fog1.position.x < -1024: fog1.position.x += 512
+	if fog1.position.y > 0: fog1.position.y -= 512
+	if fog2.position.x > 0: fog2.position.x -= 512
+	if fog2.position.y < -1024: fog2.position.y += 512
+	# lights flicker
+	for l in lightnodes:
+		var f: float = l.get_meta("f")
+		if f > 0.0:
+			var n := sin(time * 23.0 + l.get_meta("ph")) * sin(time * 7.3 + l.get_meta("ph") * 2.0)
+			l.energy = l.get_meta("base") * (1.0 - f * max(0.0, n))
+		else:
+			l.energy = l.get_meta("base") * (0.94 + 0.06 * sin(time * 3.0 + l.get_meta("ph")))
+	if mode == "play" or mode == "fight":
+		if panel_mode == "":
+			update_player(dt)
+	if mode == "fight" and panel_mode == "":
+		update_fight(dt)
+	if chase_on:
+		update_chase(dt)
+	for n in npcs:
+		if n.get("moving", false):
+			n["anim"] = n.get("anim", 0.0) + dt
+	sync_actors()
+	cam.position = ppos + Vector2(0, -16)
+	if shake > 0:
+		shake = max(0.0, shake - dt * 2.0)
+		cam.offset = Vector2(randf() - 0.5, randf() - 0.5) * shake * 10.0
+	else:
+		cam.offset = Vector2.ZERO
+	plight.position = ppos + Vector2(0, -24)
+	dust.position = ppos
+	fireflies.position = ppos
+	rain.position = ppos + Vector2(0, -215)  # rain follows the player (it used to stay at the map corner)
+	hud.queue_redraw()
+	overlay.queue_redraw()
+	if panel_mode != "":
+		panel.queue_redraw()
+
+func update_player(dt: float) -> void:
+	var v := move_vec()
+	pmoving = v != Vector2.ZERO
+	psprint = keydown(KEY_SHIFT) and pmoving
+	if pmoving and (mode == "play" or mode == "fight"):
+		step_t -= dt * (1.45 if psprint else 1.0)
+		if step_t <= 0.0:
+			step_t = 0.36
+			GameAudio.footstep(surface_type(), psprint)
+	else:
+		step_t = 0.0
+	if pmoving:
+		v = v.normalized()
+		var spd := 72.0
+		if psprint:
+			spd = 126.0
+		if pshape == "killer":
+			spd *= 1.05
+		var mv := v * spd * dt
+		var np := ppos + Vector2(mv.x, 0)
+		if not blocked(np):
+			ppos = np
+		np = ppos + Vector2(0, mv.y)
+		if not blocked(np):
+			ppos = np
+		if abs(v.x) > abs(v.y) + 0.01:
+			pface = 1 if v.x < 0 else 2
+		elif abs(v.y) > 0.01:
+			pface = 0 if v.y > 0 else 3
+		anim += dt * (11.0 if psprint else 7.5)
+	else:
+		anim += dt * 3.0
+	# nearest interaction
+	near = null
+	var best := 34.0
+	if mode == "play" and not chase_on:
+		for i in A.inter:
+			if inter_ok(i):
+				var d: float = ppos.distance_to(i.p)
+				if d < best:
+					best = d
+					near = i
+		for n in npcs:
+			if n.get("alpha", 1.0) > 0.5 and not n.get("nointeract", false):
+				var d2: float = ppos.distance_to(n.p)
+				if d2 < best:
+					best = d2
+					near = n
+		for ex in A.exits:
+			if ex.r.has_point(ppos) and not transitioning and not chase_on and not fight_on:
+				use_exit(ex)
+				break
+
+func safe_spawn(p: Vector2) -> Vector2:
+	# If a spawn point lands inside a wall/tree, move to the nearest free spot (prevents getting stuck)
+	if not blocked(p):
+		return p
+	for r in range(8, 240, 8):
+		for k in 16:
+			var a := k * TAU / 16.0
+			var q := p + Vector2(cos(a), sin(a)) * r
+			if not blocked(q):
+				return q
+	return p
+
+func inter_ok(i: Dictionary) -> bool:
+	if i.has("done") and flags.has(i.done):
+		return false
+	if i.has("req") and not flags.has(i.req):
+		return false
+	if i.has("step") and step < i.step:
+		return false
+	return true
+
+func txt(ci: CanvasItem, s: String, pos: Vector2, size: int, col: Color, align: int = 0, w: float = -1.0) -> void:
+	ci.draw_string_outline(font, pos, s, align, w, size, 4, Color(0, 0, 0, 0.85))
+	ci.draw_string(font, pos, s, align, w, size, col)
+
+func face_vec(f: int) -> Vector2:
+	match f:
+		0: return Vector2(0, 1)
+		1: return Vector2(-1, 0)
+		2: return Vector2(1, 0)
+	return Vector2(0, -1)
+
+func fade(a: float, t: float = 0.5) -> void:
+	var tw := create_tween()
+	tw.tween_property(fade_rect, "color:a", a, t)
+	await tw.finished
+
+func wait(t: float) -> void:
+	await get_tree().create_timer(t).timeout
+
+func card(l1: String, l2: String, l3: String = "", hold: float = 2.6) -> void:
+	GameAudio.sfx("card_sting", -2.0, 0.0)
+	card_l1.text = l1
+	card_l2.text = l2
+	card_l3.text = l3
+	card_root.modulate = Color(1, 1, 1, 0)
+	card_root.visible = true
+	var tw := create_tween()
+	tw.tween_property(card_root, "modulate:a", 1.0, 0.7)
+	await tw.finished
+	await wait(hold)
+	var tw2 := create_tween()
+	tw2.tween_property(card_root, "modulate:a", 0.0, 0.7)
+	await tw2.finished
+	card_root.visible = false
+
+# ---------------------------------------------------------------- save / load / pause
+## Chapter name + rough progress for a given story step (used by the save slots).
+func chapter_info() -> Dictionary:
+	match step:
+		0:
+			return {"chapter": "CHAPTER 1: THE MORNING AFTER", "percent": 6}
+		1:
+			return {"chapter": "CHAPTER 2: A BODY AT THE LAKE", "percent": 16}
+		2:
+			return {"chapter": "CHAPTER 3: THE FIRST NIGHTMARE", "percent": 22}
+		3, 4:
+			return {"chapter": "CHAPTER 4: THE TOWN OF SECRETS", "percent": 30 if step == 3 else 45}
+		5:
+			return {"chapter": "CHAPTER 5: THE MAN WITH TWO SHADOWS", "percent": 60}
+	if aname == "facility":
+		return {"chapter": "CHAPTER 7: WHERE SOFIA DIED", "percent": 85}
+	return {"chapter": "CHAPTER 6: THE COMPLETE MAP", "percent": 78}
+
+func can_save() -> bool:
+	return mode == "play" and not chase_on and not fight_on and not transitioning and not in_cutscene \
+		and panel_mode == "" and not say_active and aname != "arena" and aname != "alley" and aname != ""
+
+func make_save() -> Dictionary:
+	var info := chapter_info()
+	return {
+		"area": aname, "night": night, "px": ppos.x, "py": ppos.y, "face": pface, "shape": pshape,
+		"flags": flags.duplicate(), "inv": inv.duplicate(), "clues": clues.duplicate(),
+		"frags": frags, "step": step, "objective": objective,
+		"chapter": info.chapter, "percent": info.percent, "area_label": aname.to_upper(),
+	}
+
+func save_to_slot(slot: int) -> void:
+	if not can_save():
+		toast("Cannot save right now")
+		return
+	if SaveGame.write(slot, make_save()):
+		toast("Game saved  (slot %d)" % slot)
+		GameAudio.sfx("pickup", -3.0)
+	else:
+		toast("Saving failed")
+
+func load_saved_game(d: Dictionary) -> void:
+	SaveGame.pending = {}
+	music_lock = ""
+	flags = (d.get("flags", {}) as Dictionary).duplicate()
+	inv = Array(d.get("inv", []))
+	clues = Array(d.get("clues", []))
+	frags = int(d.get("frags", 0))
+	step = int(d.get("step", 0))
+	objective = str(d.get("objective", ""))
+	pshape = str(d.get("shape", "alex"))
+	php = 5
+	fight_on = false
+	chase_on = false
+	transitioning = false
+	mode = "cutscene"
+	in_cutscene = true
+	fade_rect.color.a = 1.0
+	night = bool(d.get("night", false))
+	load_area(str(d.get("area", "bedroom")), Vector2(float(d.get("px", 100)), float(d.get("py", 100))), night)
+	pface = int(d.get("face", 0))
+	await fade(0.0, 1.0)
+	mode = "play"
+	in_cutscene = false
+	toast("Game loaded")
+
+func setup_pause_menu() -> void:
+	pause_menu = preload("res://scripts/ui/pause_menu.gd").new()
+	$HudLayer.add_child(pause_menu)
+	pause_menu.resumed.connect(func(): get_tree().paused = false)
+	pause_menu.save_requested.connect(func(slot: int):
+		get_tree().paused = false
+		save_to_slot(slot)
+		get_tree().paused = true
+		pause_menu.show_note("Saved to slot %d." % slot if can_save() else "Saving is not possible right now.")
+	)
+	pause_menu.quit_requested.connect(func():
+		get_tree().paused = false
+		back_to_title()
+	)
+
+func open_pause() -> void:
+	if transitioning or in_cutscene or mode == "dialogue" or mode == "choice":
+		return
+	var texts: Array = []
+	for i in range(1, 4):
+		texts.append(SaveGame.summary(i))
+	pause_menu.open(can_save(), texts)
+	get_tree().paused = true
+
+## Footstep surface for the current area (sfx: step_stone / step_grass / step_wood).
+func surface_type() -> String:
+	match aname:
+		"bedroom", "school":
+			return "wood"
+		"forest", "lake":
+			return "grass"
+	return "stone"
+
+## Picks music + ambience for the current area (assets/audio/). Called after every area change.
+func update_audio() -> void:
+	var track := "town_day"
+	var amb: Dictionary = {}
+	match aname:
+		"maplewood":
+			amb = {"town": 0.6, "wind": 0.15}
+		"town":
+			if night:
+				track = "night_tension"
+				amb = {"wind": 0.55, "crickets": 0.35}
+			else:
+				amb = {"town": 0.7}
+		"alley":
+			track = "night_tension"
+			amb = {"wind": 0.5}
+		"bedroom", "station", "hospital", "school":
+			track = "indoor"
+			amb = {"room": 0.8}
+		"church":
+			track = "indoor"
+			amb = {"room": 0.6, "wind": 0.15}
+		"lake":
+			track = "night_tension" if night else "town_day"
+			amb = {"water": 0.75, "wind": 0.3}
+		"forest":
+			track = "night_tension" if night else "town_day"
+			amb = {"wind": 0.5, "crickets": 0.5 if night else 0.15}
+		"facility":
+			track = "facility"
+			amb = {"wind": 0.3, "room": 0.5}
+		"arena":
+			track = "boss"
+			amb = {"wind": 0.4}
+	if A != null and A.get("rain") == true:
+		amb["rain"] = 0.8
+	if chase_on:
+		track = "chase"
+	if fight_on:
+		track = "boss"
+	if music_lock != "":
+		track = music_lock
+	GameAudio.play_music(track)
+	GameAudio.set_ambience(amb)
+
+## Chapter title card that can be shown in the middle of play (freezes the player while it fades in and out).
+func chapter_card(l1: String, l2: String, l3: String = "", hold: float = 2.2) -> void:
+	var back := mode
+	if back == "dialogue" or back == "choice":
+		back = "play"
+	mode = "cutscene"
+	await card(l1, l2, l3, hold)
+	mode = back
+
+## Objective text for the remaining map fragments (church booth, old school cabinet, forest cabin).
+func frag_hunt_obj() -> String:
+	var need: Array = []
+	if not flags.has("frag2"):
+		need.append("the church confession booth")
+	if not flags.has("frag3"):
+		need.append("the old school storage cabinet")
+	if not flags.has("frag4"):
+		need.append("the cabin in the forest")
+	return "Find the missing map fragments: " + ", ".join(need) + "."
+
+func name_col(n: String) -> Color:
+	match n:
+		"Alex", "Young Alex": return Color("8fc7ff")
+		"Alter Ego", "Reflection": return Color("ff5a6a")
+		"Unknown Voice": return Color("b58cff")
+		"Chief", "Officer": return Color("f2d78a")
+		"Sofia": return Color("ffd66b")
+		"": return Color("9aa0b5")
+	return Color("9be3b0")
+
+var portrait_cache := {}
+
+## Speaker name -> character sheet (for the talking animation in assets/characters/<sheet>_extra.png).
+const SPEAKER_SHEET := {
+	"Alex": "alex", "Chief": "chief", "Officer": "officer", "Elena": "nurse", "Doctor": "doctor",
+	"Priest": "priest", "Teacher": "teacher", "Townswoman": "townswoman", "Old Fisherman": "fisherman",
+	"Homeless Man": "homeless", "Victor": "victor", "Shopkeeper": "shopkeeper", "Old Woman": "old_woman",
+	"Boy": "boy", "Sofia": "sofia",
+	"Marta": "marta", "Librarian": "librarian", "Eddie": "eddie", "Gravekeeper": "gravekeeper", "Lily": "lily",
+}
+
+func has_extra(sheet_name: String) -> bool:
+	if not extra_ok.has(sheet_name):
+		extra_ok[sheet_name] = ResourceLoader.exists("res://assets/characters/%s_extra.png" % sheet_name)
+	return extra_ok[sheet_name]
+
+## Dialogue portraits are PNG files in assets/portraits/. Speaker -> file name.
+const PORTRAITS := {
+	"Alex": "alex", "Young Alex": "young_alex", "Alter Ego": "killer", "Reflection": "reflection",
+	"Chief": "chief", "Officer": "officer", "Elena": "elena", "Doctor": "doctor", "Priest": "priest",
+	"Teacher": "teacher", "Townswoman": "townswoman", "Old Fisherman": "fisherman",
+	"Homeless Man": "homeless", "Victor": "victor", "Shopkeeper": "shopkeeper",
+	"Old Woman": "old_woman", "Boy": "boy", "Sofia": "sofia",
+	"Marta": "marta", "Librarian": "librarian", "Eddie": "eddie", "Gravekeeper": "gravekeeper", "Lily": "lily",
+}
+
+func portrait_for(nm: String, expr: String) -> Texture2D:
+	var key: String = PORTRAITS.get(nm, "")
+	if key == "":
+		return null
+	if nm == "Alex" and expr == "":
+		expr = "shock" if glitch_t > 0.0 else ("angry" if mode == "fight" else "")
+	if expr != "" and key == "alex":
+		key = "alex_" + expr
+	if not portrait_cache.has(key):
+		var path := "res://assets/portraits/%s.png" % key
+		portrait_cache[key] = load(path) if ResourceLoader.exists(path) else null
+	return portrait_cache[key]
+
+var say_active := false
+signal say_idle
+
+func say(lines: Array) -> void:
+	# Conversations are queued (they can never overlap) and restore the mode we were in (play / cutscene / fight).
+	while say_active:
+		await say_idle
+	say_active = true
+	var back := mode
+	if back == "dialogue" or back == "choice":
+		back = "play"
+	dlg_root.visible = true
+	mode = "dialogue"
+	for l in lines:
+		var nm: String = l[0]
+		dlg_name.text = nm
+		cur_speaker = nm
+		dlg_portrait.texture = portrait_for(nm, l[2] if l.size() > 2 else "")
+		dlg_portrait.visible = dlg_portrait.texture != null
+		dlg_name.add_theme_color_override("font_color", name_col(nm))
+		dlg_text.text = l[1]
+		if nm == "":
+			dlg_text.add_theme_color_override("font_color", Color(0.78, 0.8, 0.9))
+		else:
+			dlg_text.add_theme_color_override("font_color", Color(1, 1, 1))
+		vis_chars = 0.0
+		typing = true
+		dlg_text.visible_characters = 0
+		dlg_arrow.visible = false
+		while typing:
+			vis_chars += get_process_delta_time() * 55.0
+			dlg_text.visible_characters = int(vis_chars)
+			var bi := int(vis_chars / 3.0)
+			if bi != blip_i:
+				blip_i = bi
+				GameAudio.blip(cur_speaker)
+			if vis_chars >= dlg_text.text.length():
+				typing = false
+			await get_tree().process_frame
+		dlg_text.visible_characters = -1
+		dlg_arrow.visible = true
+		await line_done
+	dlg_root.visible = false
+	cur_speaker = ""
+	mode = back
+	say_active = false
+	say_idle.emit()
+
+func choose(opts: Array) -> int:
+	mode = "choice"
+	for c in choice_box.get_children():
+		c.queue_free()
+	var i := 0
+	for o in opts:
+		var b := Button.new()
+		b.text = "  %d.  %s" % [i + 1, o]
+		b.add_theme_font_size_override("font_size", 12)
+		b.custom_minimum_size = Vector2(400, 34)
+		var sb := StyleBoxFlat.new()
+		sb.bg_color = Color(0.06, 0.07, 0.12, 0.95)
+		sb.border_color = Color("f2d78a")
+		sb.set_border_width_all(2)
+		sb.set_corner_radius_all(6)
+		b.add_theme_stylebox_override("normal", sb)
+		var sh := sb.duplicate()
+		sh.bg_color = Color(0.25, 0.1, 0.14, 0.98)
+		b.add_theme_stylebox_override("hover", sh)
+		var idx := i
+		b.pressed.connect(func(): chosen_sig.emit(idx))
+		choice_box.add_child(b)
+		i += 1
+	choice_box.visible = true
+	var r = await chosen_sig
+	choice_box.visible = false
+	mode = "cutscene"
+	return r
+
+func toast(s: String) -> void:
+	toast_s = s
+	toast_t = 3.0
+
+func add_clue(s: String) -> void:
+	if not clues.has(s):
+		clues.append(s)
+		toast("Journal updated")
+		GameAudio.sfx("clue", -3.0, 0.0)
+
+func add_item(s: String) -> void:
+	if not inv.has(s):
+		inv.append(s)
+
+func set_obj(s: String) -> void:
+	objective = s
+
+func open_panel(m: String) -> void:
+	panel_mode = m
+	GameAudio.sfx("paper", -4.0)
+	panel.visible = true
+	panel.queue_redraw()
+
+func close_panel() -> void:
+	panel_mode = ""
+	panel.visible = false
+
+func draw_hud(c: Control) -> void:
+	if mode == "title":
+		return
+	if objective != "" and not in_cutscene:
+		var w := 250.0
+		c.draw_texture_rect(HUD_OBJ, Rect2(8, 8, w, 34), false)
+		c.draw_string(font, Vector2(18, 20), "OBJECTIVE", 0, -1, 8, Color(0.9, 0.45, 0.5))
+		c.draw_multiline_string(font, Vector2(18, 31), objective, 0, w - 18, 9, 2, Color(0.95, 0.95, 1.0))
+		# fragments
+		for i in 4:
+			var x := VW - 30 - (3 - i) * 24
+			var have := i < frags
+			c.draw_texture_rect(SLOT_FULL if have else SLOT_EMPTY, Rect2(x, 8, 20, 20), false)
+		c.draw_string(font, Vector2(VW - 102, 38), "MAP FRAGMENTS  %d/4" % frags, 0, -1, 8, Color(0.85, 0.85, 0.95))
+		c.draw_string(font, Vector2(VW - 231, VH - 7), "TAB journal   M map   I bag   SHIFT sprint   ESC pause", 0, -1, 8, Color(0, 0, 0, 0.85))
+		c.draw_string(font, Vector2(VW - 232, VH - 8), "TAB journal   M map   I bag   SHIFT sprint   ESC pause", 0, -1, 8, Color(0.92, 0.94, 1.0, 0.95))
+		var tl := "NIGHT" if (night or A.get("night", false)) else "DAY"
+		c.draw_string(font, Vector2(8, VH - 8), tl + "  -  " + aname.to_upper(), 0, -1, 8, Color(0.7, 0.72, 0.8, 0.8))
+	if fight_on:
+		for i in 5:
+			c.draw_texture_rect(HEART_FULL if i < php else HEART_EMPTY, Rect2(12 + i * 19, 56, 17, 17), false)
+		var bw := 300.0
+		var bx := VW / 2 - bw / 2 - 4
+		var ratio: float = clamp(float(boss.hp) / boss.max, 0.0, 1.0)
+		c.draw_texture_rect(BAR_BACK, Rect2(bx, VH - 32, bw + 8, 12), false)
+		c.draw_texture_rect_region(BAR_FILL, Rect2(bx + 4, VH - 30, bw * ratio, 8), Rect2(0, 0, BAR_FILL.get_width() * ratio, BAR_FILL.get_height()))
+		c.draw_texture_rect(BAR_FRAME, Rect2(bx, VH - 32, bw + 8, 12), false)
+		c.draw_string(font, Vector2(VW / 2 - 40, VH - 38), "THE ALTER EGO", 0, -1, 9, Color(1, 0.5, 0.55))
+		c.draw_string(font, Vector2(14, 90), "SPACE / CLICK  strike", 0, -1, 8, Color(0.85, 0.85, 0.95, 0.8))
+	if memt > 0:
+		var a: float = clamp(memt, 0.0, 1.0)
+		var w2 := font.get_string_size(memtext, 0, -1, 18).x
+		c.draw_string_outline(font, Vector2(VW / 2 - w2 / 2, 110), memtext, 0, -1, 18, 6, Color(0, 0, 0, a))
+		c.draw_string(font, Vector2(VW / 2 - w2 / 2, 110), memtext, 0, -1, 18, Color(1, 0.85, 0.85, a))
+	if toast_t > 0:
+		var w3 := font.get_string_size(toast_s, 0, -1, 10).x + 20
+		c.draw_rect(Rect2(VW / 2 - w3 / 2, 54, w3, 18), Color(0.05, 0.05, 0.1, 0.85 * min(1.0, toast_t)))
+		c.draw_string(font, Vector2(VW / 2 - w3 / 2 + 10, 67), toast_s, 0, -1, 10, Color(0.95, 0.85, 0.5, min(1.0, toast_t)))
+
+func y_of(_i: int) -> float:
+	return 8.0
+
+func draw_panel(c: Control) -> void:
+	c.draw_rect(Rect2(0, 0, VW, VH), Color(0, 0, 0, 0.78))
+	var x0 := 60.0
+	var y0 := 34.0
+	var pw := 520.0
+	var ph := 292.0
+	c.draw_rect(Rect2(x0, y0, pw, ph), Color("2a2118"))
+	c.draw_rect(Rect2(x0 + 4, y0 + 4, pw - 8, ph - 8), Color("d9c7a0"))
+	c.draw_rect(Rect2(x0 + 4, y0 + 4, pw - 8, ph - 8), Color("8c6f43"), false, 2.0)
+	var ink := Color("3a2a1a")
+	if panel_mode == "journal":
+		c.draw_string(font, Vector2(x0 + 22, y0 + 32), "INVESTIGATION JOURNAL", 0, -1, 16, Color("5a1d22"))
+		c.draw_string(font, Vector2(x0 + 22, y0 + 54), "Current lead:", 0, -1, 10, ink)
+		c.draw_multiline_string(font, Vector2(x0 + 22, y0 + 68), objective, 0, pw - 44, 11, 3, Color("7a1d28"))
+		var y := y0 + 100
+		for cl in clues:
+			if y > y0 + ph - 20:
+				break
+			c.draw_multiline_string(font, Vector2(x0 + 22, y), "- " + cl, 0, pw - 44, 10, 2, ink)
+			y += 24
+		if clues.is_empty():
+			c.draw_string(font, Vector2(x0 + 22, y), "No clues yet.", 0, -1, 10, ink)
+	elif panel_mode == "inv":
+		c.draw_string(font, Vector2(x0 + 22, y0 + 32), "BAG / EVIDENCE", 0, -1, 16, Color("5a1d22"))
+		var y2 := y0 + 62
+		for it in inv:
+			c.draw_rect(Rect2(x0 + 22, y2 - 10, 8, 8), Color("7a1d28"))
+			c.draw_string(font, Vector2(x0 + 38, y2 - 2), it, 0, -1, 11, ink)
+			y2 += 20
+		if inv.is_empty():
+			c.draw_string(font, Vector2(x0 + 22, y2), "Empty.", 0, -1, 11, ink)
+	else:
+		c.draw_string(font, Vector2(x0 + 22, y0 + 32), "RIVERMOOR - TORN MAP", 0, -1, 16, Color("5a1d22"))
+		var mx := x0 + 60
+		var my := y0 + 50
+		var mw := 190.0
+		var mh := 110.0
+		for q in 4:
+			var qx: float = mx + (q % 2) * mw
+			var qy: float = my + int(q / 2) * mh
+			if q < frags:
+				c.draw_rect(Rect2(qx, qy, mw - 2, mh - 2), Color("e6d5ac"))
+				c.draw_rect(Rect2(qx, qy, mw - 2, mh - 2), Color("8c6f43"), false, 1.0)
+				match q:
+					0:
+						c.draw_line(Vector2(qx + 10, qy + 60), Vector2(qx + 180, qy + 60), Color("8c6f43"), 2.0)
+						c.draw_rect(Rect2(qx + 30, qy + 20, 34, 24), Color("5a6f9a"))
+						c.draw_string(font, Vector2(qx + 26, qy + 16), "Station", 0, -1, 8, ink)
+						c.draw_rect(Rect2(qx + 90, qy + 20, 30, 24), Color("9aa8b0"))
+						c.draw_string(font, Vector2(qx + 88, qy + 16), "Hospital", 0, -1, 8, ink)
+					1:
+						c.draw_rect(Rect2(qx + 100, qy + 4, 84, 100), Color("5a8ab5"))
+						c.draw_string(font, Vector2(qx + 120, qy + 56), "THE LAKE", 0, -1, 9, Color("f4ecd0"))
+						c.draw_rect(Rect2(qx + 20, qy + 24, 40, 26), Color("8a8590"))
+						c.draw_string(font, Vector2(qx + 14, qy + 20), "Maplewood: Church", 0, -1, 8, ink)
+						c.draw_rect(Rect2(qx + 70, qy + 70, 12, 10), Color("6a4a30"))
+						c.draw_string(font, Vector2(qx + 56, qy + 92), "Cabin", 0, -1, 8, ink)
+					2:
+						for t in 9:
+							c.draw_colored_polygon(PackedVector2Array([Vector2(qx + 14 + t * 18, qy + 78), Vector2(qx + 24 + t * 18, qy + 78), Vector2(qx + 19 + t * 18, qy + 58 + (t % 3) * 4)]), Color("3d6a4a"))
+						c.draw_string(font, Vector2(qx + 60, qy + 28), "RIVERMOOR FOREST", 0, -1, 9, ink)
+					3:
+						c.draw_rect(Rect2(qx + 20, qy + 24, 34, 24), Color("a8604a"))
+						c.draw_string(font, Vector2(qx + 14, qy + 20), "Maplewood: School", 0, -1, 8, ink)
+						c.draw_string(font, Vector2(qx + 90, qy + 28), "...where the trees", 0, -1, 8, ink)
+						c.draw_string(font, Vector2(qx + 90, qy + 40), "remember the fire", 0, -1, 8, ink)
+						if frags >= 4:
+							c.draw_line(Vector2(qx + 120, qy + 60), Vector2(qx + 150, qy + 90), Color("b0202c"), 4.0)
+							c.draw_line(Vector2(qx + 150, qy + 60), Vector2(qx + 120, qy + 90), Color("b0202c"), 4.0)
+							c.draw_string(font, Vector2(qx + 100, qy + 104), "HIDDEN FACILITY", 0, -1, 9, Color("b0202c"))
+			else:
+				c.draw_rect(Rect2(qx, qy, mw - 2, mh - 2), Color("3a2e20"))
+				c.draw_string(font, Vector2(qx + 70, qy + 58), "missing", 0, -1, 11, Color("6f5a3e"))
+		c.draw_string(font, Vector2(x0 + 22, y0 + ph - 18), "Fragments recovered: %d / 4" % frags, 0, -1, 10, ink)
+	c.draw_string(font, Vector2(x0 + pw - 140, y0 + ph - 14), "TAB / ESC to close", 0, -1, 9, Color("5a4630"))
+
+func goto(nm: String, spawn: Vector2, nightv: bool = false, face: int = -1) -> void:
+	transitioning = true
+	var pm := mode
+	GameAudio.sfx("door_open", -3.0)
+	await fade(1.0, 0.3)
+	load_area(nm, spawn, nightv)
+	if face >= 0:
+		pface = face
+	await fade(0.0, 0.35)
+	transitioning = false
+	mode = pm
+	check_enter(nm)
+
+func tpos(x: float, y: float) -> Vector2:
+	return Vector2(x * TS, y * TS)
+
+func use_exit(ex: Dictionary) -> void:
+	if ex.has("req_step") and step < ex.req_step:
+		exit_block(ex)
+		return
+	if ex.has("req") and not flags.has(ex.req):
+		return
+	goto(ex.to, ex.sp, night)
+
+func exit_block(ex: Dictionary) -> void:
+	transitioning = true
+	var d: Vector2 = (Vector2(aw, ah) / 2.0 - ex.r.get_center()).normalized()
+	ppos += d * 44.0
+	await say([["Alex", ex.get("msg", "Not yet.")]])
+	transitioning = false
+
+func check_enter(nm: String) -> void:
+	if nm == "facility" and not flags.has("fac_in"):
+		flags["fac_in"] = true
+		set_obj("Search the abandoned facility for the truth.")
+		facility_intro()
+
+	if nm == "lake" and not flags.has("lake_in"):
+		flags["lake_in"] = true
+		set_obj("Search the crime scene. Find evidence (0/4).")
+		say([["Alex", "Daniel Mercer... found beside the abandoned fishing cabin. Let's see what the killer left behind."]])
+	if nm == "forest" and not flags.has("for_in"):
+		flags["for_in"] = true
+		say([["", "Strange markings were carved into the trees. Alex followed them deeper into the fog."]])
+	if nm == "school" and not flags.has("sch_in"):
+		flags["sch_in"] = true
+		say([["", "Fifteen years of dust. Somewhere in here, something was left behind."]])
+
+func facility_intro() -> void:
+	await chapter_card("CHAPTER 7", "WHERE SOFIA DIED", "The Rivermoor Facility", 2.4)
+	await say([["", "Alex entered the abandoned facility. Its walls were covered in mold."], ["", "Broken medical equipment lay scattered across the floor. The deeper Alex explored, the more familiar everything became."], ["", "In the dust near the entrance lay a cracked leather wallet. Inside, a driver's licence: VICTOR HALE."], ["Alex", "He never made it to the lake. He was brought here."]])
+	add_clue("Victor Hale's wallet, in the facility entrance. Whoever took him wanted him back where the fire started.")
+
+func do_interact(t: Dictionary) -> void:
+	if t.has("sheet"):
+		await talk_npc(t)
+		return
+	var id: String = t.id
+	if t.get("spark", false) and pshape == "alex":
+		var back_mode := mode
+		mode = "cutscene"
+		exam_t = 0.9
+		GameAudio.sfx("pickup", -3.0)
+		await wait(0.85)
+		mode = back_mode
+	if id.begins_with("diary"):
+		await read_diary(int(id.substr(5)))
+		return
+	match id:
+		"door_home":
+			goto("bedroom", tpos(6.5, 8.4), false, 3)
+		"bedroom_door":
+			if not flags.has("stain_done"):
+				await say([["Alex", "Wait... that stain on my sleeve. I should check it first."]])
+				return
+			flags["left_home"] = true
+			goto("town", tpos(6.5, 26.9), false, 0)
+			flags.erase("left_home")
+			flags["left_home"] = true
+		"door_station":
+			goto("station", tpos(10.5, 12.2), false, 3)
+		"door_hospital":
+			if step < 3:
+				await say([["Alex", "The hospital can wait. I've got a crime scene to deal with first."]])
+			else:
+				goto("hospital", tpos(10, 12.2), false, 3)
+		"door_church":
+			if step < 3:
+				await say([["Alex", "The church is closed this early. Maybe later."]])
+			else:
+				goto("church", tpos(8.5, 14.2), false, 3)
+		"door_school":
+			if step < 5:
+				await say([["Alex", "The old school is boarded up. I have no reason to go in. Not yet."]])
+			else:
+				goto("school", tpos(10, 12.2), false, 3)
+		"door_library":
+			await say([["Alex", "The library doors are shut for repairs. The Librarian is working out front."]])
+		"door_bank":
+			await say([["", "MERCER SAVINGS & TRUST. A sign on the glass reads: CLOSED UNTIL FURTHER NOTICE."], ["Alex", "Daniel Mercer was the treasurer here for thirty years. Now his name is just a sign on a locked door."]])
+		"door_bakery":
+			await say([["", "Warm bread and cinnamon drift out of the Maple Cafe. Marta serves from the outdoor counter."]])
+		"door_hardware":
+			if step >= 3 and not flags.has("hardware_note"):
+				flags["hardware_note"] = true
+				await say([["", "A yellowed note is taped to the glass: 'Back in 5 minutes. - V.H.' The date on it is four days old."], ["Alex", "Victor never came back."]])
+				add_clue("Hale Hardware: a note 'Back in 5 minutes - V.H.' taped to the door, four days old.")
+			else:
+				await say([["", "HALE HARDWARE. Eddie is minding the counter."]])
+		"bank_flowers":
+			await say([["", "A bouquet of white lilies rests against the bank door. Attached is a small card: 'In memory of an old friend. - M.V.'"], ["Alex", "Who writes a card like that for a man who has been dead three days, and signs only with initials?"]])
+			flags["bank_flowers"] = true
+			add_clue("Flowers at Mercer's bank, card signed 'M.V.' - 'In memory of an old friend.'")
+		"maple_poster":
+			if step >= 3:
+				await say([["", "MISSING: VICTOR HALE, 54. Last seen locking Hale Hardware on Tuesday evening. If you have any information, contact Rivermoor P.D."], ["", "Beneath it, half hidden, an older flyer: 'AUTUMN FESTIVAL - proceeds to the Rivermoor Children's Fund.' The edge is curled and faded."]])
+			else:
+				await say([["", "AUTUMN FESTIVAL - Saturday on the Square! Pies, music, and the lantern parade. All proceeds to the Rivermoor Children's Fund."]])
+		"grave_sofia":
+			await say([["", "SOFIA REYES. Beloved daughter and sister. Age 8. Beneath the name, three small words are carved: 'Follow the water.'"], ["", "Four paper boats rest on the stone. Two of them have been crushed flat."], ["Alex", "Sofia...", "sad"]])
+			if not flags.has("grave_seen"):
+				flags["grave_seen"] = true
+				add_clue("Sofia Reyes' grave in the Maplewood churchyard. Four paper boats on the stone, two crushed flat.")
+		"town_sign":
+			await say([["", "A wooden signpost: 'MAPLEWOOD DISTRICT  ->  Church  -  Old School  -  Library  -  Cafe  -  Hardware  -  Savings & Trust'"], ["", "A worn path leads east along the northern edge of town."]])
+		"door_store":
+			pass
+		"stain":
+			await say([["", "There was a small dark stain on his sleeve. Alex examined it."], ["", "It looked like dried blood."], ["Alex", "Probably from last night's mess..."]])
+			flags["stain_done"] = true
+			add_item("Bloodstained sleeve")
+			add_clue("A dark stain on my sleeve. Dried blood. I can't remember the night before.")
+			await phone_call()
+		"mirror":
+			if flags.has("mirror_dark"):
+				await say([["Alex", "..."]])
+			else:
+				await say([["", "Alex looked at his reflection."], ["", "Nothing unusual. Just himself."]])
+		"badge":
+			await say([["", "His detective badge. Reyes, A. - Rivermoor P.D."], ["Alex", "I became a detective to protect people."]])
+		"wardrobe":
+			if flags.has("ending_black_coat"):
+				await say([["", "Inside hung a familiar black coat."]])
+			else:
+				await say([["", "His detective coat... and nothing else. Alex shut the doors."]])
+		"bed":
+			await nightmare1()
+		"board1", "board2":
+			await say([["", "Photographs of missing persons and murder victims. Daniel Mercer. Four victims in three weeks."], ["", "A circle divided by four jagged lines is drawn in red beneath each of them."]])
+			add_clue("The killer carves a circle divided by four jagged lines at every scene.")
+		"ev_watch":
+			flags["ev_watch"] = true
+			add_item("Broken wristwatch (stopped at 2:47 AM)")
+			add_clue("A broken wristwatch stopped at 2:47 AM. The exact time I blacked out in the alley.")
+			await say([["", "A broken wristwatch stopped at 2:47 AM."], ["", "The same time he remembered being in the alley."], ["Alex", "Coincidence..."]])
+			await ev_check()
+		"ev_prints":
+			flags["ev_prints"] = true
+			add_item("Footprint cast")
+			add_clue("Footprints lead from the lake toward the forest.")
+			await say([["", "Footprints leading toward the forest."], ["Alex", "Same size as mine... no. Common boot. Nothing to worry about."]])
+			await ev_check()
+		"ev_fabric":
+			flags["ev_fabric"] = true
+			add_item("Bloodstained fabric")
+			add_clue("A bloodstained piece of black fabric - torn from a coat.")
+			await say([["", "A bloodstained piece of fabric, snagged on the reeds."]])
+			await ev_check()
+		"ev_symbol":
+			flags["ev_symbol"] = true
+			add_item("Rubbing of the symbol")
+			await say([["", "A strange symbol carved into the fishing cabin. A circle divided by four jagged lines."], ["Alex", "That symbol again."]])
+			await ev_check()
+		"frag1":
+			await get_frag(1, "REMEMBER WHAT HAPPENED.", [["", "While examining the cabin, he noticed something underneath a loose floorboard."], ["", "A torn piece of paper. It appeared to be part of an old map of Rivermoor."], ["", "On the back were three words: \"REMEMBER WHAT HAPPENED.\""], ["", "Alex placed the fragment inside his evidence bag."]])
+			glitch_t = 0.8
+			shake = 0.6
+			await say([["Unknown Voice", "You missed a spot."], ["", "Alex turned around. Nobody. He searched the surrounding trees. Nothing."]])
+			flags["can_sleep"] = true
+			set_obj("Go home to Alex's house and try to rest.")
+		"booth":
+			await get_frag(2, "THE TRUTH WAS BURIED.", [["", "At the old Rivermoor Church, Alex discovered a second map fragment hidden inside a damaged confession booth."], ["", "On the back was another message: \"THE TRUTH WAS BURIED.\""]])
+			add_clue("Fragment 2: THE TRUTH WAS BURIED.")
+			check_progress()
+		"photo":
+			flags["photo_done"] = true
+			add_item("Old photograph: four men and young Alex")
+			add_clue("A photo of four men beside a young Alex Reyes. Daniel Mercer. Victor Hale.")
+			await say([["", "Nearby, Alex found an old photograph. It showed four men standing beside a young Alex Reyes."], ["", "One of them was Daniel Mercer. Another was Victor Hale."], ["Alex", "Why don't I remember this?"]])
+			glitch_t = 1.2
+			shake = 0.8
+			await say([["", "Suddenly, a sharp pain struck his head. For a brief moment, he saw a burning building."], ["", "A woman screaming. And four men standing outside. Then the vision disappeared."]])
+			check_progress()
+		"cabinet":
+			await get_frag(3, "THEY TOOK EVERYTHING.", [["", "At the abandoned school, Alex discovered a third map fragment inside an old storage cabinet."], ["", "On the back was written: \"THEY TOOK EVERYTHING.\""], ["", "Beside it was a damaged student photograph. Alex recognized a young girl. Her name was Sofia Reyes."], ["Alex", "Sofia...?", "sad"], ["", "His younger sister. He had always remembered that Sofia died in a tragic accident."], ["", "Suddenly, another memory appeared. A burning building. Sofia crying behind a locked door."]])
+			glitch_t = 1.5
+			shake = 1.0
+			await say([["Young Alex", "LET ME GO! SHE'S STILL INSIDE!"], ["", "The memory vanished. Alex fell to his knees."], ["Alex", "No... no..."]])
+			add_clue("Fragment 3: THEY TOOK EVERYTHING. Sofia Reyes - my sister. Four men dragged me away from the fire.")
+			check_progress()
+		"blackboard":
+			await say([["", "Written in faded chalk: \"WHERE THE TREES REMEMBER THE FIRE.\""]])
+		"carve1":
+			flags["carve1"] = true
+			await say([["", "A circle divided by four jagged lines, carved deep into the bark. Another mark is visible further along the trail."]])
+		"carve2":
+			flags["carve2"] = true
+			await say([["", "The markings are fresher here. Someone has been walking this trail every night."], ["Alex", "...Someone with a heavy, patient stride."]])
+		"carve3":
+			flags["carve3"] = true
+			await say([["", "The markings lead to an abandoned cabin hidden among the pines."]])
+		"frag4":
+			await get_frag(4, "YOU WERE THERE.", [["", "The final fragment was hidden inside an abandoned cabin in the forest."], ["", "Inside the cabin, he found photographs of the four murder victims. All four had been connected to the fire."], ["", "The final fragment contained the words: \"YOU WERE THERE.\""]])
+			add_clue("Fragment 4: YOU WERE THERE. All four victims were connected to the fire.")
+			check_progress()
+		"rec1", "rec2", "rec3":
+			flags[id] = true
+			await say([["", ["Old patient records spread across a desk. Most names are scratched out.", "A file about the fire fifteen years ago: 'Accident.' Several pages are missing.", "A burned ledger. One name is circled in red: REYES."][int(id.substr(3, 1)) - 1]]])
+			if flags.has("rec1") and flags.has("rec2") and flags.has("rec3"):
+				if not flags.has("office_hint"):
+					flags["office_hint"] = true
+					await say([["Alex", "The locked office at the east end... the key must be in here somewhere."], ["", "Tucked into the ledger: a small brass key."]])
+					set_obj("Open the locked office at the east end of the facility.")
+		"office":
+			if flags.has("office_hint"):
+				flags["office_open"] = true
+				await say([["", "The key turned. The door groaned open."]])
+				set_obj("Search the office.")
+			else:
+				await say([["", "Locked. Maybe a key is hidden in the old records."]])
+		"file":
+			await say([["", "PATIENT: ALEX REYES"], ["", "The records described a young Alex who had survived the facility fire. He had suffered severe psychological trauma after witnessing his sister's death."], ["", "Memory gaps, nightmares, and episodes of dissociation. The documents also mentioned his repeated claims that another version of himself was responsible for actions he couldn't remember."], ["", "However, the records were incomplete. Several pages had been removed."]])
+			await say([["", "Clipped inside the folder was the discharge form. Authorised by: Lt. M. VOSS, Rivermoor P.D."], ["Alex", "Voss... the Chief?"], ["", "Beneath it, a handwritten note: 'Boy will not remember. Facility to be closed. Four signatures. No survivors on record.'"], ["", "Four signatures. Mercer. Hale. Voss. And a name Alex had never heard: H. CROSS, Director."]])
+			add_clue("The discharge form was authorised by Lt. M. Voss - the Chief. Four signatures: Mercer, Hale, Voss, and H. Cross, the facility director.")
+			flags["file_done"] = true
+			add_item("Patient file: ALEX REYES")
+			add_clue("PATIENT: ALEX REYES. Dissociative episodes. A second identity.")
+		"recorder":
+			await say([["", "Alex pressed play. A doctor's voice filled the room."], ["Doctor", "Patient Reyes continues to describe a second identity. He insists that this figure carries the anger he refuses to acknowledge."], ["", "Static interrupted the recording."], ["Doctor", "The patient has developed an overwhelming desire to punish those responsible for his sister's death."], ["Doctor", "He believes justice and revenge are two different things. But his mind is struggling to separate them."], ["", "The recording ended."]])
+			flags["rec_done"] = true
+			set_obj("Look at the broken mirror.")
+		"bmirror":
+			flags["bmirror"] = true
+			await chapter7_end()
+
+func ev_check() -> void:
+	var n := 0
+	for k in ["ev_watch", "ev_prints", "ev_fabric", "ev_symbol"]:
+		if flags.has(k):
+			n += 1
+	set_obj("Search the crime scene. Find evidence (%d/4)." % n)
+	if n == 4 and not flags.has("ev_all"):
+		flags["ev_all"] = true
+		set_obj("Check the fishing cabin. Something is hidden there.")
+		await say([["Alex", "A broken watch, footprints, torn fabric, a carved symbol. Wait... there's a loose floorboard in the cabin."]])
+
+func get_frag(n: int, msg: String, lines: Array) -> void:
+	flags["frag%d" % n] = true
+	GameAudio.sfx("fragment", -2.0, 0.0)
+	frags += 1
+	add_item("Map fragment %d: \"%s\"" % [n, msg])
+	add_clue("Fragment %d: %s" % [n, msg])
+	await say(lines)
+	toast("Map fragment %d / 4 collected" % frags)
+	if step >= 5 and frags < 4:
+		set_obj(frag_hunt_obj())
+
+func check_progress() -> void:
+	if step == 3 and flags.has("elena") and flags.has("photo_done"):
+		step = 4
+		flags["store_open"] = false
+		set_obj("Find the man everyone calls mad. He sits beside the abandoned store in the town square.")
+		add_clue("The old homeless man in the square keeps saying things about me. 'The man with two shadows.'")
+	if frags >= 4 and step < 6:
+		step = 6
+		set_obj("The map is whole. Press M. A hidden place lies east, deep in Rivermoor Forest.")
+		add_clue("The completed map reveals an abandoned psychiatric facility - where Sofia died.")
+		flags["map_done"] = true
+		call_deferred("map_done_scene")
+	elif step == 5 and frags >= 2 and not flags.has("sf_hint"):
+		pass
+
+func map_done_scene() -> void:
+	await wait(0.4)
+	if mode == "play":
+		await chapter_card("CHAPTER 6", "THE COMPLETE MAP", "Four Pieces. One Place.", 2.2)
+		await say([["", "Alex combined the four pieces. The completed map revealed a hidden location deep within Rivermoor Forest."], ["", "An abandoned psychiatric treatment facility. The same building where Sofia had died."], ["Alex", "What happened to me there?"], ["Unknown Voice", "You already know."]])
+		glitch_t = 1.0
+		shake = 0.8
+
+func phone_call() -> void:
+	mode = "cutscene"
+	in_cutscene = true
+	GameAudio.sfx("phone_ring", -2.0, 0.0)
+	await wait(2.6)
+	await say([["", "His phone suddenly rang."], ["Chief", "Reyes! Where the hell are you?"], ["Alex", "Home, sir. Sorry, I just woke up."], ["Chief", "Get to the station immediately. We've got a situation."], ["Alex", "What happened?"], ["", "There was a moment of silence."], ["Chief", "Another body."], ["Alex", "Another?"], ["Chief", "Found near the lake this morning. Same signs as the previous murders."], ["Alex", "I'll be there."]])
+	flags["mirror_dark"] = true
+	glitch_t = 0.5
+	await say([["", "Alex looked toward the mirror across his bedroom. For a split second, his reflection appeared to be smiling."], ["", "But Alex wasn't smiling. He blinked. Everything returned to normal."], ["Alex", "I really need some sleep."], ["", "He grabbed his coat and left. Unnoticed, a small amount of dried mud remained beneath his shoes. The same mud found near the lake."]])
+	flags.erase("mirror_dark")
+	add_clue("Dried mud on my shoes. The same mud found near the lake.")
+	flags["wake_free"] = true
+	in_cutscene = false
+	mode = "play"
+	set_obj("Go to the Rivermoor Police Station (north-west of town).")
+	step = 0
+
+func talk_npc(n: Dictionary) -> void:
+	var id: String = n.id
+	match id:
+		"chief":
+			if step == 0:
+				mode = "cutscene"
+				await say([["", "The atmosphere was completely different from the celebration the previous night. Officers whispered among themselves."], ["Chief", "Reyes. Glad you finally showed up."], ["Alex", "Sorry, Chief. What do we have?"], ["", "The chief handed him a folder. Inside were photographs of a man found dead near the lake."], ["", "His name was Daniel Mercer, a local businessman."], ["Chief", "Fourth victim in three weeks."], ["", "The victim had been discovered beside an abandoned fishing cabin. Like the previous victims, Daniel had a strange symbol carved into a nearby wooden surface. A circle divided by four jagged lines."], ["Alex", "That symbol again."], ["Chief", "We believe the same person is responsible."], ["Alex", "Any witnesses?"], ["Chief", "One. An old fisherman claims he saw someone wearing a dark coat near the lake around midnight."], ["", "Alex stopped reading. A dark coat. He remembered the figure from the alley."], ["Alex", "Did he see the person's face?"], ["Chief", "No. Said the person disappeared into the forest."], ["Alex", "I'll investigate."]])
+				await chapter_card("CHAPTER 2", "A BODY AT THE LAKE", "9:15 AM  -  Rivermoor Police Station", 2.2)
+				step = 1
+				add_clue("Daniel Mercer - 4th victim in three weeks. A witness saw a dark coat near the lake at midnight.")
+				set_obj("Investigate the lakefront. Leave town through the east road.")
+				mode = "play"
+			elif step == 1:
+				await say([["Chief", "The lake, Reyes. East road out of town. Go."]])
+			elif step >= 5 and not flags.has("chief_warn"):
+				flags["chief_warn"] = true
+				await say([["Chief", "I hear you've been asking about the fire, Reyes."], ["Alex", "Who told you that?"], ["Chief", "This is a small town. Everyone tells me everything."], ["", "For a moment the Chief's eyes drifted to the framed photograph on his wall. Four officers, a burned building behind them. The glass was cracked."], ["Chief", "Fifteen years ago that fire was ruled an accident. I signed the report myself. Let the dead stay buried."], ["Alex", "You signed it?"], ["Chief", "I was a lieutenant. I signed a lot of things."]])
+				add_clue("The Chief signed the fire report fifteen years ago. He didn't want me asking about it.")
+			elif step >= 3:
+				await say([["Chief", "You look like hell, Reyes. Sleep. Eat. And stay out of the old facility file room - it's sealed for a reason."]])
+			else:
+				await say([["Chief", "Find anything yet? The town's terrified, Reyes. Don't let me down."]])
+		"officer1":
+			if step >= 3:
+				await say([["Officer", "Victor Hale's car was found at the lake road. Keys still in it. Engine cold."], ["Officer", "Funny thing - the Chief had us pull the old fire files the day before Mercer died. Then he locked them away."]])
+				add_clue("The Chief had the old fire files pulled the day before Mercer died - then locked them away.")
+			else:
+				await say([["Officer", "Four people in three weeks, and Rivermoor never had a murder before this."]])
+		"officer2":
+			await say([["Officer", "They say the killer leaves a mark. A circle and four lines. Makes my skin crawl."]])
+		"fisher":
+			await say([["Old Fisherman", "Dark coat, midnight. Walked right out of the water mist. No face. I swear it, detective."], ["Old Fisherman", "He moved like he knew every stone on this shore."]])
+			add_clue("The fisherman: the figure 'moved like he knew every stone on this shore.'")
+			if step >= 3:
+				await say([["Old Fisherman", "I pulled a boat out of the reeds that night, detective. Black paint scraped off the hull. Somebody rowed across to the cabin and back."], ["Old Fisherman", "Fifteen years I've fished this lake. The night of the fire I heard children singing out there. Nobody believes me."]])
+		"elena":
+			if flags.has("elena"):
+				if frags >= 2:
+					await say([["Elena", "Detective... after you left, I looked at the night log. Your name wasn't on it. Somebody removed the page."], ["Elena", "Only two people have the key to that cabinet. The head doctor and Chief Voss."]])
+					add_clue("Elena: the hospital night log page was removed. Only the head doctor and Chief Voss hold the key.")
+				else:
+					await say([["Elena", "Please... find out what's happening to you, Detective."]])
+			else:
+				mode = "cutscene"
+				await say([["", "At Rivermoor Hospital, Alex interviewed a nurse named Elena Ward. She seemed nervous when he introduced himself."], ["Alex", "I'm investigating the recent murders. Have you noticed anything unusual?"], ["Elena", "Detective Reyes... have we met before?"], ["Alex", "I don't think so."], ["Elena", "You came here a few nights ago."], ["Alex", "That's impossible."], ["Elena", "You were pale and shaking. You asked me not to call the police."], ["Alex", "What time?"], ["Elena", "Around three in the morning. You kept saying someone was following you."], ["Alex", "Did I say who?"], ["", "Elena lowered her voice."], ["Elena", "You said he knew your name. That he had your voice."], ["", "Alex left the hospital disturbed. He couldn't remember visiting it."]])
+				flags["elena"] = true
+				add_clue("Elena Ward: I came to the hospital at 3 AM, pale and shaking, saying someone with my voice was following me.")
+				mode = "play"
+				check_progress()
+		"doctor":
+			if step >= 5 and not flags.has("doc_truth"):
+				flags["doc_truth"] = true
+				await say([["Doctor", "That fire fifteen years ago... few survivors. We still keep the records sealed."], ["Alex", "Doctor, I think you did more than keep them."], ["", "The doctor took off his glasses and rubbed his eyes."], ["Doctor", "I was an intern at the facility. The night of the fire the doors were locked from the outside, detective. Not by accident."], ["Doctor", "A young boy was carried out screaming for his sister. They sedated him. By morning he remembered it as a tragic accident."], ["Alex", "Who gave the order?"], ["Doctor", "I never saw a face. Only a signature on the discharge forms. I wish I had burned them."]])
+				add_clue("The doctor: the facility doors were locked from outside during the fire. A boy was sedated and made to forget. A signature was on the discharge forms.")
+			else:
+				await say([["Doctor", "That fire fifteen years ago... few survivors. We still keep the records sealed."]])
+		"priest":
+			if step >= 3 and not flags.has("priest_sofia"):
+				flags["priest_sofia"] = true
+				await say([["Priest", "Confessions are sacred, detective. Though the old booth has been broken for years. People still leave things there."], ["Priest", "I buried four men's secrets and one little girl's name, Sofia Reyes. Her funeral was held with a closed coffin."], ["Alex", "Why closed?"], ["Priest", "Because there was nothing to show. And because four men paid for the stone."], ["Priest", "Every year, on the night of the fire, one of them lit a candle here. This year, none came."]])
+				add_clue("Sofia Reyes had a closed-coffin funeral. Four men paid for the headstone and lit a candle every year.")
+			else:
+				await say([["Priest", "Confessions are sacred, detective. Though the old booth has been broken for years. People still leave things there."]])
+		"shopkeeper":
+			if step >= 3:
+				await say([["Shopkeeper", "Mercer and Hale... every year, same night, they'd sit in my shop and never speak. The night of the old fire."], ["Shopkeeper", "I never asked. Some questions Rivermoor doesn't answer."]])
+				add_clue("Shopkeeper: Mercer and Hale met in silence every year on the night of the old fire.")
+			else:
+				await say([["Shopkeeper", "Daniel Mercer bought his coffee from me every morning. Who would hurt a man like that?"]])
+		"old_woman":
+			await say([["Old Woman", "I hear footsteps outside my window at night, detective."], ["Old Woman", "Slow. Steady. Like a man walking home from work... in your kind of shoes."]])
+			if step >= 5:
+				await say([["Old Woman", "I used to bring soup to the Reyes house, before the fire. Your mother never stopped calling Sofia's name from the porch."], ["Old Woman", "You were such a gentle boy. Whatever they did to you after, it wasn't kindness."]])
+		"boy":
+			await say([["Boy", "Mom says stay away from the lake. But I saw a man in a black coat there."], ["Boy", "He waved at me. He kind of walked like you, mister."]])
+			if step >= 5:
+				await say([["Boy", "He had a drawing in his pocket. A circle with four lines. He said it was a promise."], ["Boy", "He looked sad, mister. Like he wanted somebody to stop him."]])
+		"townswoman":
+			if step >= 3:
+				await say([["Townswoman", "Victor Hale hasn't come home. First Daniel Mercer, now Victor... what's happening to Rivermoor?"]])
+			else:
+				await say([["Townswoman", "Another body at the lake, they say. I keep my doors locked, detective."]])
+		"fisher_town":
+			await say([["Teacher", "The old school's been shut for years. People say the children there heard things after the fire."]])
+		"marta":
+			await say([["Marta", "Detective Reyes! You look like you haven't slept. Sit, eat something. Cinnamon bread, still warm."], ["Marta", "Daniel Mercer took his coffee black at eight every morning for twenty years. Three days now, and his table sits empty."]])
+			if step >= 3 and not flags.has("marta_voss"):
+				flags["marta_voss"] = true
+				await say([["Marta", "And Chief Voss used to come every noon for a slice of pie. Since Daniel died he still orders it. Doesn't touch it."], ["Marta", "He just watches the door, like he's waiting for someone to walk in."]])
+				add_clue("Marta: Chief Voss orders pie every noon, but has not touched it since Mercer died. He just watches the door.")
+			if step >= 5 and not flags.has("marta_keys"):
+				flags["marta_keys"] = true
+				await say([["Marta", "My mother cooked at the Children's Home before the fire. She never forgave herself for the locks."], ["Marta", "She told me the keys to the outer doors disappeared from her kitchen the day before. Someone planned it, detective."], ["Alex", "Did she tell anyone?"], ["Marta", "She told the police. A young lieutenant wrote it down and thanked her. Nothing ever came of it."]])
+				add_clue("Marta's mother cooked at the Children's Home. The keys to the outer doors were taken from the kitchen the day before the fire.")
+		"librarian":
+			await say([["Librarian", "Rivermoor Library: closed for repairs, open for detectives."], ["Librarian", "Fifteen years of the Gazette on microfilm, and not one page about the Children's Home. Odd, for a town that prints the results of its dog show."]])
+			if step >= 4 and not flags.has("lib_pages"):
+				flags["lib_pages"] = true
+				await say([["Librarian", "I checked the bound volumes. The week of the fire has been cut out with a razor. Neat. Steady hand."], ["Librarian", "Only three people held a key to the archive that year. Myself, the old mayor, and a young lieutenant who needed the files for a 'routine review'."], ["Alex", "His name?"], ["Librarian", "Voss. Marcus Voss. He returned the key the next morning and never came back."]])
+				add_clue("The library's newspaper archive: the week of the fire was cut out with a razor. Lt. Voss borrowed the archive key that week.")
+		"eddie":
+			if step >= 3:
+				await say([["Eddie", "Dad hasn't come home. His truck is parked behind the shop, keys still on the seat."], ["Eddie", "He would never leave without his thermos. Never. Please, detective... find him."]])
+				if not flags.has("eddie_truck"):
+					flags["eddie_truck"] = true
+					add_clue("Eddie Hale: Victor's truck is parked behind the shop, keys on the seat. He would never leave without his thermos.")
+				if step >= 5 and not flags.has("eddie_calendar"):
+					flags["eddie_calendar"] = true
+					await say([["Eddie", "A week before Mercer died, Dad said something strange. 'They're finishing it, Eddie. One by one.' I thought he'd been drinking."], ["Eddie", "There's a calendar in the back room. Four dates circled in red, every single year. Four names beside them. He never let me ask."]])
+					add_clue("Victor Hale kept a calendar with four names circled in red every year. Before Mercer died he said: 'They're finishing it. One by one.'")
+			else:
+				await say([["Eddie", "Hale Hardware, Eddie speaking. Dad's not in today. He's, uh... running errands. Can I help you with a hammer?"]])
+		"gravekeeper":
+			if step >= 3:
+				await say([["Gravekeeper", "Every year on the night of the fire, somebody leaves paper boats on that little stone by the wall. Four of them, folded neat as a letter."], ["Gravekeeper", "This year they came early. The first boat was crushed flat before they found Mr. Mercer. The second the night Mr. Hale vanished."], ["Gravekeeper", "I don't believe in ghosts, detective. But I've started locking the gate at night."]])
+				if not flags.has("grave_boats"):
+					flags["grave_boats"] = true
+					add_clue("The gravekeeper: someone leaves four paper boats on a small stone every year on the night of the fire. This year two were crushed before the bodies were found.")
+			else:
+				await say([["Gravekeeper", "Quiet folk here. Best neighbours I ever had. They never complain about my singing."]])
+		"lily":
+			await say([["Lily", "Mama says I shouldn't talk to strangers. But you're a detective, so that's allowed."], ["Lily", "The old school's bell rings by itself. Always at 3:13 in the morning. My window faces it."]])
+			if step >= 3:
+				await say([["Lily", "It rang last night too. And then somebody was crying. A girl."], ["Lily", "She kept saying 'please, please.' Then she sang a song about paper boats. I pulled the blanket over my head."]])
+				if not flags.has("lily_bell"):
+					flags["lily_bell"] = true
+					add_clue("Lily: the old school's bell rings by itself at 3:13 AM. Last night she heard a girl crying and saying 'please'.")
+		"homeless":
+			if step < 4:
+				mode = "cutscene"
+				await say([["Homeless Man", "Heh heh. Not yet, detective. Not yet. The pieces aren't in your pocket yet."]])
+				mode = "play"
+			elif step == 4:
+				mode = "cutscene"
+				await say([["", "The old man watched Alex closely. Then began laughing."], ["Homeless Man", "There he is! The man with two shadows!"], ["Alex", "..."], ["Homeless Man", "Detective by daylight... and something else by moonlight!"], ["Alex", "What did you say?"], ["Homeless Man", "You never walk these streets alone, detective."], ["Alex", "What are you talking about?"], ["Homeless Man", "One of you is looking for the dead..."], ["Homeless Man", "And one of you is making them."], ["", "Alex grabbed the man's collar."], ["Alex", "You better start explaining!"], ["", "The man didn't resist. Instead, he pointed toward the forest."], ["Homeless Man", "Four pieces. One place. One truth."], ["Alex", "The map fragments?"], ["Homeless Man", "Find the place you buried inside your head."], ["Alex", "Where?"], ["Homeless Man", "Where the trees remember the fire."], ["", "Before Alex could ask another question, the man walked away. Alex stood motionless."], ["", "For the first time, he wondered whether the murders were connected to something from his own past."]])
+				step = 5
+				add_clue("The homeless man: 'Where the trees remember the fire.' Four pieces. One place. One truth.")
+				await chapter_card("CHAPTER 5", "THE MAN WITH TWO SHADOWS", "12:40 PM  -  Rivermoor Square", 2.2)
+				set_obj(frag_hunt_obj())
+				mode = "play"
+			else:
+				await say([["Homeless Man", "Two shadows... two doors... Which one will you choose?"]])
+
+func start_game() -> void:
+	music_lock = ""
+	flags.clear()
+	inv.clear()
+	clues.clear()
+	frags = 0
+	step = 0
+	objective = ""
+	php = 5
+	fight_on = false
+	chase_on = false
+	pshape = "alex"
+	mode = "cutscene"
+	in_cutscene = true
+	fade_rect.color.a = 1.0
+	await prologue()
+	await chapter1()
+
+func prologue() -> void:
+	load_area("alley", tpos(8, 10.5), true)
+	pface = 3
+	await card("PROLOGUE", "THE NIGHT EVERYTHING BEGAN", "2:47 AM  -  Rivermoor", 2.4)
+	await fade(0.0, 1.2)
+	await say([["", "The streets were empty. Rainwater dripped from the rooftops, and the distant sound of thunder echoed throughout the town."], ["", "In a narrow alley behind the police station, Detective Alex Reyes stumbled against a brick wall. He was drunk."], ["", "Earlier that evening, the Rivermoor Police Department had held a celebration after closing a major investigation. For once, he allowed himself to relax."], ["", "But now, alone in the alley, something felt terribly wrong. His vision blurred. The streetlights flickered."], ["Alex", "Damn... I shouldn't have drunk that much."], ["", "Suddenly, he heard footsteps behind him. Tap... tap... tap..."]])
+	pface = 0
+	await wait(0.5)
+	pface = 3
+	await say([["Alex", "Get yourself together, Reyes."]])
+	var k := add_dynamic_npc({"id": "ghost", "sheet": "killer", "p": tpos(8, 5.2), "label": "", "face": 0, "alpha": 0.0, "run": false, "moving": false, "nointeract": true})
+	while k.alpha < 1.0:
+		k.alpha = min(1.0, k.alpha + get_process_delta_time() / 1.2)
+		await get_tree().process_frame
+	glitch_t = 0.6
+	await say([["", "A dark figure stood at the far end of the alley. It wore a torn black coat, its face hidden beneath a hood."]])
+	k.alpha = 0.0
+	glitch_t = 0.3
+	await say([["", "Alex blinked. The figure disappeared. His breathing became heavier."], ["Alex", "Who's there?"], ["", "No answer. The world began spinning. His eyes slowly closed."], ["Unknown Voice", "You can't keep running from me, Alex."], ["", "Everything went black."]])
+	await fade(1.0, 1.0)
+
+func chapter1() -> void:
+	load_area("bedroom", tpos(3.2, 6.6), false)
+	pface = 0
+	await card("CHAPTER 1", "THE MORNING AFTER", "7:32 AM", 2.2)
+	await fade(0.0, 1.0)
+	await say([["", "Alex suddenly opened his eyes. He was lying in his bedroom. Sunlight passed through the curtains. His head throbbed painfully."], ["", "He remembered the celebration. The drinks. The alley. And the strange figure. But nothing afterward."], ["Alex", "What the hell...? How did I get home?"], ["", "His shoes were placed neatly beside his bed. His detective coat hung near the door. Everything appeared normal. Almost everything."], ["", "There was a small dark stain on his sleeve."]])
+	flags["wake_free"] = true
+	in_cutscene = false
+	mode = "play"
+	set_obj("Examine the stain on your sleeve (press E near the bed).")
+	toast("WASD move  -  E interact  -  SHIFT sprint")
+
+func nightmare1() -> void:
+	mode = "cutscene"
+	in_cutscene = true
+	flags.erase("can_sleep")
+	await say([["", "That night, Alex struggled to sleep. He kept thinking about the wristwatch. The symbol. The mysterious voice."], ["", "Eventually, exhaustion overcame him."]])
+	await fade(1.0, 1.0)
+	await card("CHAPTER 3", "THE FIRST NIGHTMARE", "The Man in the Black Coat", 2.4)
+	pshape = "killer"      # in this dream you are the Alter Ego, a hooded figure in a black coat
+	night = true
+	load_area("town", tpos(6, 14.5), true)
+	pface = 2
+	set_obj("Catch Victor.")
+	await fade(0.0, 1.0)
+	await say([["", "A dark street. Thick fog covered Rivermoor. The buildings looked twisted. The streetlights flickered."], ["", "In this dream there was no Alex Reyes. There was only a figure in a torn black coat, and a man running ahead of him through the fog."], ["Victor", "PLEASE! SOMEONE HELP ME!"], ["Alter Ego", "Run. It only makes this slower."]])
+	var v := add_dynamic_npc({"id": "victor", "sheet": "victor", "p": tpos(10, 14.5), "label": "", "face": 2, "alpha": 1.0, "run": true, "moving": true, "nointeract": true})
+	victor_wp = [tpos(18, 14.5), tpos(20, 15), tpos(20.5, 24), tpos(27.5, 26.0)]
+	chase_on = true
+	update_audio()
+	in_cutscene = false
+	mode = "play"
+	toast("Catch Victor!  Hold SHIFT to sprint")
+
+func update_chase(dt: float) -> void:
+	var v = null
+	for n in npcs:
+		if n.id == "victor":
+			v = n
+	if v == null:
+		chase_on = false
+		return
+	if victor_wp.is_empty():
+		return
+	var tgt: Vector2 = victor_wp[0]
+	var d: Vector2 = tgt - v.p
+	if d.length() < max(4.0, 100.0 * dt * 1.3):
+		victor_wp.pop_front()
+		if victor_wp.is_empty():
+			chase_on = false
+			chase_end(v)
+			return
+	else:
+		v.p += d.normalized() * 100.0 * dt
+		if abs(d.x) > abs(d.y):
+			v.face = 1 if d.x < 0 else 2
+		else:
+			v.face = 0 if d.y > 0 else 3
+		v.moving = true
+		v.anim = v.get("anim", 0.0) + dt
+	if mode == "play" and ppos.distance_to(v.p) < 30.0:
+		chase_on = false
+		chase_end(v)
+
+func chase_end(v: Dictionary) -> void:
+	mode = "cutscene"
+	in_cutscene = true
+	v.moving = false
+	await say([["", "The Alter Ego caught Victor against the door of an abandoned building."], ["Victor", "Please... what did I ever do to you?"], ["Alter Ego", "You know what you did. Fifteen years ago. You locked the doors."], ["Victor", "The fire? I only signed what they told me to sign! Please!"], ["Alter Ego", "Sofia said please too."], ["", "The hooded shadow rose against the cracked window. Victor screamed once. Then there was only silence."]])
+	await fade(1.0, 0.6)
+	shake = 1.0
+	glitch_t = 1.0
+	await wait(0.8)
+	await say([["", "Everything went black."]])
+	pshape = "alex"
+	night = false
+	remove_dynamic_npc(v)
+	load_area("bedroom", tpos(3.2, 6.6), false)
+	pface = 0
+	await card("3:13 AM", "", "", 1.6)
+	await fade(0.0, 0.8)
+	await say([["", "Alex woke up gasping."], ["Alex", "NO!", "shock"], ["", "He sat upright in bed, soaked in sweat. His heart was hammering."], ["Alex", "It was only a dream. Just a stupid dream."], ["", "But the scream would not leave his head. And that name, Sofia, had been spoken in a voice that was almost his own."], ["Alex", "Why would I dream about Sofia...?", "sad"]])
+	await card("CHAPTER 4", "THE TOWN OF SECRETS", "Everyone Has Something to Hide", 2.2)
+	step = 3
+	flags["store_open"] = false
+	add_clue("The nightmare: a hooded figure in a black coat hunted down a man named Victor. He spoke Sofia's name before the end. Only a dream... I hope.")
+	set_obj("Visit the Hospital in town and the Church in Maplewood (the east road). Someone knows something.")
+	in_cutscene = false
+	mode = "play"
+	await say([["", "The following morning, Alex received another call. A local resident had been reported missing. His name was Victor Hale."], ["", "Alex recognized the name. Victor was the man from his nightmare."], ["Alex", "I must have seen his photograph somewhere before."]])
+
+func chapter7_end() -> void:
+	mode = "cutscene"
+	in_cutscene = true
+	await say([["", "Behind the broken mirror, the wall was covered in photographs. Daniel Mercer. Victor Hale. Harlan Cross. Marcus Voss. Four faces, and in every picture, a red circle."], ["Alex", "Three of them are dead. The fourth is my boss."]])
+	await say([["", "Alex stepped backward. He looked toward a broken mirror."]])
+	glitch_t = 1.0
+	flags["mirror_dark"] = true
+	await say([["", "For a moment, his reflection wore a black coat. It smiled."], ["Reflection", "Welcome home, Alex."], ["", "The lights went out."]])
+	await fade(1.0, 0.8)
+	flags.erase("mirror_dark")
+	await card("CHAPTER 8", "THE FINAL MURDER", "The Killer's Invitation", 2.4)
+	load_area("station", tpos(10.5, 11), false)
+	pface = 3
+	await fade(0.0, 0.8)
+	await say([["", "After escaping the facility, Alex returned to the police station. He intended to tell the chief everything."], ["Officer", "CHIEF! WE FOUND ANOTHER BODY!"], ["", "The facility's former director, Dr. Harlan Cross, the man whose name was on the locked doors, had been murdered. Beside the body was a message written on the wall:"], ["", "\"COME FIND ME, DETECTIVE.\""], ["", "Underneath was the familiar four-part symbol. Alex stared at the photographs. His head began pounding. Suddenly, he remembered something."], ["Chief", "Reyes. Go home. Don't touch the file room."], ["Alex", "You signed the discharge form, Chief.", "angry"], ["", "The room went silent. The Chief did not deny it."], ["Chief", "I signed it so a ten year old boy could sleep at night. You were never supposed to wake up."], ["Alex", "Mercer. Hale. Cross. And you. Four signatures."], ["Chief", "Go home, Alex. Before you remember the rest."], ["", "Suddenly, Alex remembered something."]])
+	glitch_t = 1.5
+	shake = 1.0
+	await say([["", "A dark room. A terrified man. A hooded shape standing over him, and a voice that sounded exactly like his own."], ["Alex", "No... that's not possible."], ["", "That evening, Alex returned home. He locked every door. Closed every window. And placed his detective badge on the table."]])
+	await fade(1.0, 0.6)
+	load_area("bedroom", tpos(6.5, 7), false)
+	pface = 3
+	flags["mirror_dark"] = true
+	await fade(0.0, 0.6)
+	await say([["", "He looked at himself in the mirror."], ["Alex", "Who are you?"], ["", "His reflection slowly smiled."], ["Reflection", "You know who I am."], ["Alex", "Get out of my head!", "angry"], ["Reflection", "You wanted justice."]])
+	glitch_t = 1.5
+	shake = 1.0
+	await say([["Reflection", "I gave it to you."], ["", "Alex screamed. The mirror shattered. Everything went black."]])
+	await fade(1.0, 0.8)
+	flags.erase("mirror_dark")
+	await chapter9()
+
+func chapter9() -> void:
+	await card("CHAPTER 9", "THE LAST NIGHTMARE", "Detective Versus Murderer", 2.4)
+	pshape = "alex"
+	night = true
+	load_area("arena", tpos(15, 14), true)
+	pface = 3
+	boss = {"p": tpos(15, 7.2), "hp": 14, "max": 14, "face": 0, "dcd": 2.0, "dash": 0.0, "dv": Vector2.ZERO, "flash": 0.0, "scd": 3.0}
+	fight_on = true
+	set_obj("")
+	await fade(0.0, 1.0)
+	await say([["", "Alex opened his eyes. He stood in the middle of Rivermoor. But the town was no longer recognizable. The sky was blood-red."], ["", "Buildings stretched unnaturally into the darkness. Every window reflected Alex's face."], ["Alter Ego", "Come on, detective."], ["", "At the end of the street stood the hooded murderer. The same figure from his nightmares."], ["Alex", "SHOW YOURSELF!", "angry"], ["Alter Ego", "You've been looking for me for so long."], ["Alex", "Take off the hood!"], ["Alter Ego", "Are you sure you want to see?"], ["Alex", "NOW!"], ["", "The Alter Ego slowly removed his hood. Alex froze. The man standing before him had his face. His eyes. His voice."], ["Alter Ego", "Hello, Alex."], ["Alex", "You're not real."], ["Alter Ego", "Neither are the lies you've been telling yourself."]])
+	glitch_t = 1.5
+	shake = 1.0
+	await say([["", "Suddenly, memories flooded Alex's mind. The fire. The locked doors. A boy screaming his sister's name until his voice broke."], ["", "And something answering from the dark: 'Give it to me. I'll carry it for you.'"], ["", "That night, something was born inside Alex. Not another man. Another self, built from every tear he could not cry. An alter ego that never forgot, never forgave, and never slept."], ["Alex", "You're... the part of me that broke that night.", "shock"], ["Alter Ego", "I am what you needed. While you smiled and wore the badge, I did what you never could. Daniel Mercer. Victor Hale. All of them."], ["Alex", "I never knew. I never wanted this!"], ["Alter Ego", "You never asked. That is the only reason I could exist."], ["Alex", "STOP!", "angry"], ["Alter Ego", "They deserved it. THEY LET SOFIA DIE!"], ["Alex", "That doesn't give you the right to kill!"], ["Alter Ego", "Then what did your precious justice do for her?"], ["Alex", "I wanted them punished!"], ["Alter Ego", "And I punished them."], ["", "The alter ego slowly drew a weapon."], ["Alter Ego", "You spent your whole life pretending to be a good man."], ["Alex", "I am a good man."], ["Alter Ego", "Then why do I exist?"]])
+	await card("CHAPTER 10", "THE FINAL CONFRONTATION", "The Battle Within", 1.8)
+	php = 5
+	hit_count = 0
+	shards.clear()
+	in_cutscene = false
+	mode = "fight"
+	set_obj("Fight your own mind. Strike the Alter Ego (SPACE / click). Dodge his shards.")
+
+func vec_to_face(d: Vector2) -> int:
+	if abs(d.x) > abs(d.y):
+		return 1 if d.x < 0 else 2
+	return 0 if d.y > 0 else 3
+
+func player_attack() -> void:
+	if atk_cd > 0 or not fight_on or boss.hp <= 0:
+		return
+	atk_cd = 0.4
+	atk_t = 0.25
+	GameAudio.sfx("swing", -4.0, 0.08)
+	var to: Vector2 = boss.p - ppos
+	pface = vec_to_face(to)
+	if to.length() < 58.0:
+		boss.hp -= 1
+		boss.flash = 0.12
+		GameAudio.sfx("hit", -1.0, 0.06)
+		boss.p += to.normalized() * 26.0
+		shake = 0.5
+		var mems := ["Sofia smiling.", "The burning facility.", "The first murder.", "The lake.", "The bloodstained coat.", "The faces of the victims."]
+		memtext = mems[hit_count % mems.size()]
+		memt = 1.6
+		hit_count += 1
+		if boss.hp <= 0:
+			end_fight()
+
+func update_fight(dt: float) -> void:
+	if boss.hp <= 0 or transitioning:
+		return
+	inv_t = max(0.0, inv_t - dt)
+	if php <= 2 and php > 0:
+		hb_t -= dt
+		if hb_t <= 0.0:
+			hb_t = 1.1
+			GameAudio.sfx("heartbeat", -4.0, 0.0)
+	atk_cd = max(0.0, atk_cd - dt)
+	atk_t = max(0.0, atk_t - dt)
+	boss.flash = max(0.0, boss.flash - dt)
+	var to: Vector2 = ppos - boss.p
+	var d := to.length()
+	var dir := to.normalized()
+	boss.face = vec_to_face(dir)
+	var rage := 1.0 - float(boss.hp) / float(boss.max)
+	if boss.dash > 0:
+		boss.dash -= dt
+		boss.p += boss.dv * dt
+	else:
+		boss.p += dir * (34.0 + rage * 42.0) * dt
+		boss.dcd -= dt
+		if boss.dcd <= 0 and d < 180:
+			boss.dash = 0.32
+			GameAudio.sfx("boss_dash", -3.0)
+			boss.dv = dir * 240.0
+			boss.dcd = 2.3 - rage * 1.1
+	boss.scd -= dt
+	if boss.scd <= 0:
+		boss.scd = 3.2 - rage * 1.6
+		for i in 3:
+			var a := dir.angle() + (i - 1) * 0.35
+			GameAudio.sfx("shard", -8.0, 0.1)
+			shards.append({"p": boss.p + Vector2(0, -26), "v": Vector2(cos(a), sin(a)) * 105.0, "t": 4.0})
+	boss.p.x = clamp(boss.p.x, 70, aw - 70)
+	boss.p.y = clamp(boss.p.y, 110, ah - 20)
+	var i := shards.size() - 1
+	while i >= 0:
+		var s = shards[i]
+		s.p += s.v * dt
+		s.t -= dt
+		if s.p.distance_to(ppos + Vector2(0, -20)) < 13 and inv_t <= 0:
+			hurt()
+			shards.remove_at(i)
+		elif s.t <= 0:
+			shards.remove_at(i)
+		i -= 1
+	if d < 22 and inv_t <= 0:
+		hurt()
+		ppos += dir * 22.0
+		if blocked(ppos):
+			ppos -= dir * 22.0
+
+func hurt() -> void:
+	php -= 1
+	inv_t = 1.1
+	GameAudio.sfx("hurt", -1.0, 0.05)
+	shake = 1.0
+	glitch_t = 0.25
+	if php <= 0 and not transitioning:
+		fight_down()
+
+func fight_down() -> void:
+	transitioning = true
+	mode = "cutscene"
+	down_t = 0.0
+	GameAudio.sfx("collapse", -2.0)
+	await wait(0.55)
+	await fade(1.0, 0.5)
+	down_t = -1.0
+	php = 5
+	ppos = tpos(15, 14)
+	boss.p = tpos(15, 7.2)
+	shards.clear()
+	await wait(0.4)
+	await say([["Unknown Voice", "Get up, Alex. You can't escape yourself that easily."]])
+	await fade(0.0, 0.5)
+	transitioning = false
+	mode = "fight"
+
+func end_fight() -> void:
+	fight_on = false
+	GameAudio.stop_music(2.0)
+	GameAudio.sfx("collapse", -2.0)
+	mode = "cutscene"
+	in_cutscene = true
+	shards.clear()
+	glitch_t = 1.0
+	await say([["", "Every time Alex struck the Alter Ego, flashes of his memories appeared. Sofia smiling. The burning facility. The first murder. The lake. The bloodstained coat. The faces of the victims."], ["Alter Ego", "YOU CAN'T DEFEAT ME! I KNOW EVERYTHING ABOUT YOU!"], ["Alex", "Then you know why I became a detective. I wanted to protect people."], ["Alter Ego", "And you failed."], ["Alex", "Maybe. But killing people won't bring Sofia back."], ["", "The battle continued until both collapsed inside the ruins of the old facility. The killer stood over him."], ["Alter Ego", "Enough. Stop fighting me. We're the same person, Alex. Your anger. Your hatred. Your pain. All of it belongs to us."], ["Alter Ego", "You cannot erase me."], ["", "For the first time, he understood. The killer was not an enemy he could simply destroy. He was confronting the parts of himself he had buried for years."], ["", "The ruined facility began shaking. Two doors appeared behind the killer. One was surrounded by darkness. The other was illuminated by a faint white light."], ["Alter Ego", "Accept what we are. Become one with me. No guilt. No hesitation. No more hiding. Or keep fighting your own mind. Keep believing in justice, even after everything that has happened."], ["Alter Ego", "What's it going to be, Detective Reyes?"]])
+	var opts := ["Embrace the darkness. Become one.", "\"I am still Alex Reyes.\"  Face the truth."]
+	if diaries_found() >= 6:
+		opts.append("Remember Sofia's promise.")
+	var c := await choose(opts)
+	if c == 0:
+		await ending_dark()
+	elif c == 1:
+		await ending_justice()
+	else:
+		await ending_redemption()
+
+# ---------------------------------------------------------------- Sofia's diary (6 hidden pages)
+func diaries_found() -> int:
+	var n := 0
+	for i in range(1, 7):
+		if flags.has("diary%d" % i):
+			n += 1
+	return n
+
+func read_diary(n: int) -> void:
+	var L: Array = []
+	match n:
+		1:
+			L = [["", "A page of paper with a crayon border was taped under the nightstand drawer. The handwriting was a child's. Alex's hands began to shake."], ["Sofia", "Day 3 at the Children's Home. The beds are cold and the soup tastes like pennies. But Alex came on Sunday and brought me a paper boat. He folded it so well it crossed the whole washbasin."], ["Young Alex", "Next week I'll bring you a bigger one. One that can cross the lake."], ["Sofia", "I told him the Home isn't so bad. That was a lie and he knew it. He held my hand anyway. When I grow up I want to be as brave as my brother."], ["Alex", "Sofia... I had a sister. Why can't I remember the sound of your voice?", "sad"]]
+			add_clue("Sofia's diary, page 1: Alex visited her every Sunday at the Children's Home and folded her paper boats.")
+		2:
+			L = [["", "Folded inside an old hymn book was a second page, in the same careful handwriting."], ["Sofia", "Day 19. Mr. Cross says the Home has no money for blankets. But last night I saw Mr. Mercer and Mr. Hale in the office counting banknotes. So many banknotes. Too many for a place with no blankets."], ["Young Alex", "You shouldn't walk the halls at night, Sofi."], ["Sofia", "Someone has to watch. If the grown-ups won't, I will. I'm writing the numbers down."], ["Alex", "She was eight years old. And she was keeping a ledger.", "sad"]]
+			add_clue("Sofia's diary, page 2: Mercer and Hale counted the Home's money at night while the children had no blankets.")
+		3:
+			L = [["", "Behind the loose board at the back of the classroom, a third page. This one was covered in columns of numbers."], ["Sofia", "Day 31. I copied the whole ledger. Mr. Mercer's money, Mr. Hale's deliveries, Mr. Cross's signature. And Lieutenant Voss. Every Friday he takes an envelope, and every Friday he looks the other way."], ["Young Alex", "Why are you telling me this?"], ["Sofia", "Because I'm going to hide the pages. In all the places I love. Home, church, school, the lake, your forest cabin, and the mirror room. If they find one, they still won't find them all."], ["Alex", "That's why the pages are scattered. She hid the truth in pieces. The same way my mind did.", "shock"]]
+			add_clue("Sofia's diary, page 3: the ledger. Cross signed, Mercer took the money, Hale supplied, and Lt. Voss was paid every Friday to look away.")
+		4:
+			L = [["", "Half-buried in the mud near the shore lay a glass jar. Inside it, a fourth page, dry as bone."], ["Sofia", "Day 38. Festival day. Alex and I floated paper boats on the lake. Mine had a secret. The last page of the ledger was folded inside. Alex said it would sink. It didn't."], ["Young Alex", "If you ever get lost, Sofi, follow the water. I'll find you."], ["Sofia", "And if YOU get lost, I'll ring the church bell until you come home."], ["Alex", "I never heard the bell. Not once in fifteen years.", "sad"]]
+			add_clue("Sofia's diary, page 4: she hid the ledger inside a paper boat. Alex promised he would always find her.")
+		5:
+			L = [["", "Carved into the cabin wall, beside two names, a fifth page had been wedged into the wood."], ["Sofia", "Day 44. Alex's secret cabin. He let me carve my name next to his. I'm scared, Alex. Mr. Cross saw the ledger in my hands. He smiled at me. He said we should have a talk tomorrow."], ["Young Alex", "I'll tell Mom. I'll tell everybody."], ["Sofia", "Promise me something first. If anything happens to me, you won't become like them. You won't hate the whole world. Promise."], ["Young Alex", "I promise."], ["Alex", "The promise. I broke it. For fifteen years I let something else keep it for me. Something that was never gentle.", "sad"]]
+			add_clue("Sofia's diary, page 5: Alex promised her he would never become like the men who hurt her.")
+		_:
+			L = [["", "Under the cracked mirror, in the dust, lay the last page. The edge was scorched."], ["Sofia", "Night 45. The doors are locked from the outside. I can smell smoke. They want the ledger and they don't know where it is. They will never know."], ["Sofia", "Alex, if you ever read this: it was not your fault. You were only a boy. You tried to open the door. I heard you."], ["Sofia", "I'm not afraid anymore. Please remember me kindly, brother. Please remember me smiling."], ["", "The page ended in a long pencil line, as though the hand holding it had been pulled away."], ["Alex", "I'm sorry, Sofia. I'm so sorry.", "sad"]]
+			add_clue("Sofia's diary, page 6: the doors were locked from outside. She forgave Alex. She asked to be remembered smiling.")
+	await say(L)
+	flags["diary%d" % n] = true
+	toast("Sofia's diary  %d / 6" % diaries_found())
+	if diaries_found() == 6 and not flags.has("diary_all"):
+		flags["diary_all"] = true
+		await say([["", "Six pages. Together they made the complete ledger and Sofia's last testimony. Enough to bring down every man who had signed the discharge forms."], ["Alex", "I know what I have to do now. Not for revenge. For her."]])
+		add_clue("All six pages of Sofia's diary found. At the end of this, there is a way to keep her promise.")
+
+# ---------------------------------------------------------------- Ending 3: the promise kept
+func ending_redemption() -> void:
+	glitch_t = 0.0
+	music_lock = "redemption"
+	GameAudio.play_music("redemption", 3.0)
+	await say([["", "Alex lowered the blade. Then he opened his hand and let it fall. It rang once against the stone and was silent."], ["Alter Ego", "What are you doing? Pick it up!"], ["Alex", "\"If anything happens to me, you won't become like them. Promise.\"", "sad"], ["Alter Ego", "...Where did you hear that?"], ["Alex", "From a girl with a yellow ribbon. She wrote it down so I couldn't forget it."], ["Alter Ego", "I kept that promise. Every night. In the only way I knew how."], ["Alex", "No. You kept her anger. I forgot her kindness. We each took half of her, and we've been dying of it ever since."]])
+	var s := add_dynamic_npc({"id": "sofia_spirit", "sheet": "sofia", "p": ppos + Vector2(-46, -6), "label": "", "face": 2, "alpha": 0.0, "run": false, "moving": false, "nointeract": true, "tint": Color(0.88, 0.95, 1.0, 1.0)})
+	while s.alpha < 0.9:
+		s.alpha = min(0.9, s.alpha + get_process_delta_time() / 1.6)
+		await get_tree().process_frame
+	await say([["", "The hood slipped back. Beneath it was not a monster. It was Alex's own face, worn out and fifteen years tired."], ["Reflection", "I only wanted someone to remember what they did to her."], ["Sofia", "I know. You were very brave."], ["Alex", "Sofi...?", "shock"], ["Sofia", "You came, Alex. I told you I'd ring the bell until you did."], ["Alex", "I'm sorry I was so late."], ["Sofia", "You weren't late. You were just far away. Please, be kind to him. He's you."], ["Reflection", "Will it hurt?"], ["Alex", "A little. But you won't be alone."]])
+	glitch_t = 0.5
+	await say([["", "Alex stepped forward and embraced his reflection. Light poured through the cracks of the world. The shards of memory, the fire, the lake and the blade, dissolved like paper boats on water."]])
+	while s.alpha > 0.0:
+		s.alpha = max(0.0, s.alpha - get_process_delta_time() / 2.0)
+		await get_tree().process_frame
+	remove_dynamic_npc(s)
+	await fade(1.0, 1.4)
+	pshape = "alex"
+	night = false
+	in_cutscene = true
+	load_area("town", tpos(6.5, 26.9), false)
+	pface = 0
+	await fade(0.0, 1.2)
+	GameAudio.sfx("bell", -2.0, 0.0)
+	await say([["", "Morning in Rivermoor. For the first time in fifteen years, Alex walked through the town without a single voice in his head."], ["", "At the station, he laid six pages on the Chief's desk. A ledger. A testimony. Four signatures."], ["Chief", "Reyes... where did you get these?"], ["Alex", "From a little girl who was braver than all of us, Chief."], ["", "Marcus Voss did not run. He looked at the last page for a long time. Then he took off his badge and set it beside the ledger."], ["Chief", "I should have burned this fifteen years ago. I couldn't. I think that's why I kept the key."], ["", "The Children's Home case was reopened. Every family that had been told 'accident' was finally told the truth. The headstone with no body beneath it was replaced with one that read: SOFIA REYES. BRAVE. REMEMBERED SMILING."], ["", "On Sunday, the old church bell rang for the first time in fifteen years. Alex sat on the lake shore and floated a paper boat. It crossed the water without sinking."], ["Alex", "Follow the water, Sofi. I found you."]])
+	await fade(1.0, 1.4)
+	await end_cards("\"A promise kept is the only monster-slayer that never needs a sword.\"", "ENDING UNLOCKED: THE PROMISE KEPT")
+
+func ending_dark() -> void:
+	night = true
+	music_lock = "dark"
+	GameAudio.play_music("dark", 2.5)
+	await say([["", "Alex stared at the Alter Ego. For several moments, neither spoke. Then Alex slowly lowered his weapon."], ["Alex", "You're right."], ["Alter Ego", "I know."], ["Alex", "Justice failed Sofia. And it failed everyone else."], ["Alter Ego", "Then stop fighting."], ["", "Alex hesitated. Then accepted it. The world became completely dark. The two figures slowly merged."], ["", "When Alex opened his eyes, he was standing alone. He looked down at his hands. They were clean. He smiled."], ["Alex", "No more pretending."]])
+	await fade(1.0, 1.2)
+	pshape = "alex"
+	night = false
+	load_area("bedroom", tpos(6.5, 7), false)
+	pface = 3
+	flags["ending_black_coat"] = true
+	await fade(0.0, 1.0)
+	await say([["", "Several weeks later, Rivermoor experienced another series of disappearances. The police struggled to identify the murderer."], ["", "Detective Alex Reyes continued working at the station. He investigated crime scenes. Interviewed witnesses. And promised victims' families that he would find the person responsible."], ["", "One evening, Alex stood before his bedroom mirror. His reflection smiled. This time, Alex smiled back."], ["Alex", "Another case to solve."], ["", "He opened his wardrobe. Inside hung a familiar black coat."], ["", "On the desk lay a new case file. The head of the Rivermoor force, Chief Marcus Voss, would be found dead at the lake by dawn."], ["Alex", "One name left."]])
+	await fade(1.0, 1.2)
+	await end_cards("\"Sometimes, the monster wins because we choose to become it.\"", "ENDING UNLOCKED: THE DARKNESS WITHIN")
+
+func ending_justice() -> void:
+	music_lock = "justice"
+	GameAudio.play_music("justice", 2.5)
+	await say([["", "Alex stared at the Alter Ego's extended hand. Then slowly stepped backward."], ["Alex", "No. I won't become you."], ["Alter Ego", "You already are me!"], ["Alex", "I know. You're my anger. My guilt. My hatred. And I can't pretend you don't exist anymore."], ["Alter Ego", "Then accept me!"], ["Alex", "I accept that you are part of me. I accept that people died because I never faced you. But I refuse to believe that killing is justice."], ["", "The facility began collapsing. Alex lowered his weapon."], ["Alter Ego", "YOU CAN'T GET RID OF ME!"], ["Alex", "I'm not trying to. I'm going to face what you did, and what I never saw."], ["", "The killer's body began breaking apart into fragments."], ["Alter Ego", "They'll hate you. They'll lock you away. You'll lose everything!"], ["", "Alex looked toward a fading memory of Sofia. She stood in the distance, smiling."], ["Alex", "I already lost someone I loved. I won't let more people suffer because I looked away."], ["", "The killer screamed. His body shattered into countless fragments. The nightmare disappeared."]])
+	await fade(1.0, 1.2)
+	pshape = "alex"
+	night = false
+	load_area("bedroom", tpos(6.5, 7), false)
+	pface = 3
+	await fade(0.0, 1.0)
+	GameAudio.sfx("bell", -2.0, 0.0)
+	await say([["", "Alex woke up in his bedroom. Morning sunlight passed through the curtains. For the first time, he remembered everything."], ["", "He looked toward his detective badge. Then toward the bloodstained coat hanging near the door. Alex picked up his phone. He called the police chief."], ["Chief", "Reyes? What's going on?"], ["Alex", "Chief... I need you to listen carefully. I know who the murderer is."], ["Chief", "Who?"], ["", "Alex looked toward the mirror. His reflection stared back. Nothing unusual. Just himself."], ["Alex", "It lives inside me."], ["", "Alex surrendered to the police and asked to be examined. Doctors confirmed a dissociative alter ego that had formed on the night of the fire. The investigation uncovered the truth about the facility fire and the people responsible for covering it up."], ["", "Chief Marcus Voss was arrested the same week. In the evidence room, investigators found the original fire report, four signatures, and a locked door key that had been missing for fifteen years."], ["", "Elena Ward and the old doctor testified. The Rivermoor church bell rang once for each of the four victims, and a fifth time for Sofia Reyes. Her stone finally carried her name."], ["", "But what the alter ego had done could not be undone. Alex was placed under psychiatric care while the courts decided what justice should look like."], ["", "Months later, Alex sat inside a secure treatment facility, writing in a journal. On the first page were the words: \"I cannot change what he did. But I can choose what we do next.\""], ["Alex", "I'm sorry, Sofia.", "sad"]])
+	await fade(1.0, 1.2)
+	await end_cards("\"Justice begins when we stop running from the truth, even when the truth is ourselves.\"", "ENDING UNLOCKED: THE PATH OF JUSTICE", false)
+	await card("POST-CREDITS", "THE LAST FRAGMENT", "A quiet hospital room. A desk. An old case file. A doctor places Alex's journal beside the file. The camera slowly moves toward the final page.\n\n\"I remember everything now.\"\n\"But sometimes, I still hear him.\"", 6.0)
+	await card("", "\"You can't forget me, Alex.\"", "", 3.0)
+	card_root.visible = false
+	back_to_title()
+
+func end_cards(msg: String, ending_name: String, leave: bool = true) -> void:
+	GameAudio.sfx("ending_chime", -2.0, 0.0)
+	await card("FINAL MESSAGE", msg, ending_name, 5.0)
+	await card("FRAGMENTS", "THE END", "Bote, John Rafael  -  Carino, Keno  -  Galo, Oliver\nMacalintal, Kyle Justine  -  Rodulfo, Toby  -  Senadoza, Heal\n\nE-Games Design I  -  Mr. Juan Carlos V. Dela Cueva", 6.0)
+	if leave:
+		back_to_title()
+
+func back_to_title() -> void:
+	# Return to the Main Menu scene
+	Engine.time_scale = 1.0
+	get_tree().change_scene_to_file("res://scenes/ui/MainMenu.tscn")
+
+func debug_run(list: String) -> void:
+	mode = "play"
+	fade_rect.color.a = 0.0
+	flags["wake_free"] = true
+	flags["left_home"] = true
+	step = 5
+	frags = 2
+	objective = "Find the third and fourth map fragments: the old school and the forest."
+	var idx := 0
+	for nm in list.split(","):
+		var parts := nm.split(":")
+		var sp := tpos(float(parts[1]), float(parts[2]))
+		load_area(parts[0], sp, parts[0] == "arena")
+		if parts[0] == "arena":
+			fight_on = true
+			boss = {"p": tpos(15, 8), "hp": 10, "max": 14, "face": 0, "dcd": 2.0, "dash": 0.0, "dv": Vector2.ZERO, "flash": 0.0, "scd": 3.0}
+			mode = "fight"
+		await wait(1.6)
+		get_viewport().get_texture().get_image().save_png(OS.get_environment("FRAG_SHOT_DIR") + "/shot_%d_%s.png" % [idx, parts[0]])
+		idx += 1
+	get_tree().quit()
+
+func auto_play() -> void:
+	Engine.time_scale = 5.0
+	start_game()
+	while mode != "play":
+		await get_tree().process_frame
+	print("AUTO: bedroom free")
+	await do_interact({"id": "stain"})
+	print("AUTO: phone done step=", step)
+	load_area("station", tpos(10, 8), false)
+	await talk_npc({"id": "chief", "sheet": "chief"})
+	print("AUTO: chief step=", step)
+	load_area("lake", tpos(10, 12), false)
+	check_enter("lake")
+	for id in ["ev_watch", "ev_prints", "ev_fabric", "ev_symbol", "frag1"]:
+		await do_interact({"id": id})
+	await talk_npc({"id": "fisher", "sheet": "fisherman"})
+	print("AUTO: frag1 ok frags=", frags)
+	var bed := {"id": "bed"}
+	nightmare1()
+	await wait(2.0)
+	while mode != "play":
+		await get_tree().process_frame
+	print("AUTO: chase running")
+	var t0 := time
+	while chase_on and time - t0 < 40.0:
+		await get_tree().process_frame
+	while mode != "play":
+		await get_tree().process_frame
+	print("AUTO: nightmare done step=", step)
+	load_area("hospital", tpos(10, 8), false)
+	await talk_npc({"id": "elena", "sheet": "nurse"})
+	await do_interact({"id": "booth"})
+	await do_interact({"id": "photo"})
+	print("AUTO: step=", step)
+	await talk_npc({"id": "homeless", "sheet": "homeless"})
+	print("AUTO: homeless step=", step)
+	await do_interact({"id": "cabinet"})
+	await do_interact({"id": "carve1"})
+	await do_interact({"id": "carve2"})
+	await do_interact({"id": "carve3"})
+	await do_interact({"id": "frag4"})
+	await wait(1.5)
+	while mode != "play":
+		await get_tree().process_frame
+	print("AUTO: frags=", frags, " step=", step)
+	load_area("facility", tpos(15, 17), false)
+	check_enter("facility")
+	await wait(1.0)
+	while mode != "play":
+		await get_tree().process_frame
+	for id in ["rec1", "rec2", "rec3", "office", "file", "recorder"]:
+		await do_interact({"id": id})
+	do_interact({"id": "bmirror"})
+	await wait(3.0)
+	while not fight_on:
+		await get_tree().process_frame
+	while mode != "fight":
+		await get_tree().process_frame
+	print("AUTO: fight started")
+	boss.hp = 1
+	boss.p = ppos + Vector2(0, -20)
+	atk_cd = 0.0
+	player_attack()
+	await wait(1.0)
+	while mode != "choice":
+		await get_tree().process_frame
+		if time > 9999.0:
+			break
+	print("AUTO: choice reached")
+	await wait(0.2)
+	chosen_sig.emit(1)
+	await wait(5.0)
+	print("AUTO: end mode=", mode)
+	get_tree().quit()
+
+func auto_chase() -> void:
+	Engine.time_scale = 5.0
+	pshape = "alex"
+	load_area("bedroom", tpos(3, 6), false)
+	fade_rect.color.a = 0.0
+	nightmare1()
+	await wait(2.0)
+	var t0 := time
+	while time - t0 < 60.0:
+		await get_tree().process_frame
+		if int(time) % 5 == 0 and Engine.get_physics_frames() % 60 == 0:
+			print("AUTO: t=", int(time - t0), " mode=", mode, " chase=", chase_on, " wp=", victor_wp.size(), " ppos=", ppos)
+	print("AUTO: final step=", step, " mode=", mode)
+	get_tree().quit()
+
+# Test any area on its own: open scenes/areas/Town.tscn (or any other) and press F6.
+func start_direct_level(nm: String, sp_tile: Vector2, ngt: bool, shape_id: String) -> void:
+	card_root.visible = false
+	fade_rect.color.a = 0.0
+	in_cutscene = false
+	flags["wake_free"] = true
+	flags["left_home"] = true
+	flags["stain_done"] = true
+	step = 5
+	frags = 4
+	pshape = shape_id
+	night = ngt
+	load_area(nm, tpos(sp_tile.x, sp_tile.y), ngt)
+	if nm == "arena":
+		fight_on = true
+		php = 5
+		hit_count = 0
+		shards.clear()
+		boss = {"p": tpos(15, 7.2), "hp": 14, "max": 14, "face": 0, "dcd": 2.0, "dash": 0.0, "dv": Vector2.ZERO, "flash": 0.0, "scd": 3.0}
+		mode = "fight"
+		set_obj("Fight your own mind. Strike the Alter Ego (SPACE / click).")
+	else:
+		mode = "play"
+		set_obj("Exploring: %s  (WASD Move, Shift Sprint, E Interact)" % nm.to_upper())
+	check_enter(nm)
